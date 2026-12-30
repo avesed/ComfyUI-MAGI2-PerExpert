@@ -6,26 +6,27 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-HEADS, HEAD, KV_HEADS, TILE = 64, 128, 8, 128  # attention
+HEADS, HEAD, KV_HEADS, TILE = 64, 128, 8, 64  # attention; TILE: keys at once, as in kernels.cu
 MAX_SHARED = 8  # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
-# name: (blocks from the integer arguments, threads per block, bytes of shared memory)
+ROUND = 256     # as in kernels.cu
+# name: (blocks from the arguments, threads per block, bytes of shared memory)
 GRID = {
-    "score": (lambda n: 16 * -(-n // 8) // 8 + 1, 256, 0),
-    "count": (lambda n: n * 128 // 256 + 1, 256, 0),
-    "plan": (lambda n: 16, 256, 0),
-    "place": (lambda n: n * 128 // 256 + 1, 256, 0),
-    "rotate": (lambda n: n, 512, 0),
-    "gather": (lambda n: n // 8 + 1, 256, 0),
-    "gemm13": (lambda: 256 * 64, 256, 64 * 512),
-    "rotate2": (lambda n: n // 8 + 1, 256, 0),
-    "gemm2": (lambda: 256 * 16, 256, 32 * 2048),
-    "collect": (lambda n: n // 8 + 1, 256, 0),
-    "mix_in": (lambda n: n // 32 + 1, 256, 0),
-    "mix_out": (lambda n: n // 8 + 1, 256, 0),
-    "rms_norm": (lambda n: n // 8 + 1, 256, 0),
-    "swiglu": (lambda n, width: n * width // 512 + 1, 256, 0),
-    "queries": (lambda n, *_: n * 8, 256, 0),
-    "attend": (lambda n, _: 8 * -(-n // 16), 32, 16 * TILE),
+    "score": (lambda *a: 16 * -(-a[-1] // 8) // 8 + 1, 256, 0),
+    "count": (lambda *a: a[-1] * 128 // 256 + 1, 256, 0),
+    "plan": (lambda *a: 16, 256, 0),
+    "place": (lambda *a: a[-1] * 128 // 256 + 1, 256, 0),
+    "rotate": (lambda *a: a[-1], 512, 0),
+    "gather": (lambda *a: a[-1] // 8 + 1, 256, 0),
+    "gemm13": (lambda *a: 256 * 64, 128, 64 * 512),
+    "rotate2": (lambda *a: a[-1] // 8 + 1, 256, 0),
+    "gemm2": (lambda bank, plan, *a: (len(plan) - 256) * 8, 256, 64 * 512),
+    "collect": (lambda *a: a[-1] // 8 + 1, 256, 0),
+    "mix_in": (lambda *a: a[-1] // 32 + 1, 256, 0),
+    "mix_out": (lambda *a: a[-1] // 8 + 1, 256, 0),
+    "rms_norm": (lambda *a: a[-1] // 8 + 1, 256, 0),
+    "swiglu": (lambda x, out, n, width: n * width // 512 + 1, 256, 0),
+    "queries": (lambda q, *a: len(q) * 8, 256, 0),
+    "attend": (lambda *a: 8 * -(-a[-2] // 128), 256, 2 * 2 * TILE * HEAD + 128 * TILE),
 }
 
 
@@ -73,16 +74,16 @@ class Kernels:
     def __call__(self, name, *args):
         """Tensors go as addresses, integers as C ints, on torch's current stream."""
         blocks, threads, shared = GRID[name]
-        blocks = blocks(*(a for a in args if not torch.is_tensor(a)))
+        blocks = blocks(*args)
         values = [ctypes.c_void_p(a.data_ptr()) if torch.is_tensor(a) else ctypes.c_int(a) for a in args]
         pointers = (ctypes.c_void_p * len(values))(*map(ctypes.addressof, values))
         self.check(self.driver.cuLaunchKernel(self.functions[name], blocks, 1, 1, threads, 1, 1, shared,
                                               ctypes.c_void_p(torch.cuda.current_stream().cuda_stream), pointers, None))
 
     @staticmethod
-    def chunks(tokens):
-        """The parts that count and place want their counts in."""
-        return 1
+    def shapes(tokens):
+        """The parts that count and place want their counts in, the length of a head's plan."""
+        return 1, 2 * 256 + tokens * 8 // ROUND
 
     def norm(self, x, w):
         out = torch.empty_like(x)
@@ -99,8 +100,9 @@ class Kernels:
 
 
 def swap(x):
-    """INT8 [..., 128] in the order of the kernels: every 64 columns as [thread][tile of 16]."""
-    return x.unflatten(-1, (2, 4, 4, 4)).transpose(-3, -2).flatten(-4).contiguous()
+    """INT8 [..., rows, columns] in the order in which a warp loads them: every 8 rows and 64 columns are its 32 threads' uint4s."""
+    x = x.unflatten(-1, (-1, 4, 4, 4)).unflatten(-5, (-1, 8))  # [..., rows / 8, 8, columns / 64, tile, thread, 4]
+    return x.transpose(-5, -4).transpose(-3, -2).contiguous()
 
 
 class Attention:

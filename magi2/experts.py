@@ -74,11 +74,12 @@ class Bank:
         """Per head: plan (expert, first row, rows), and the token and weight of each row, and each token's rows."""
         run, tokens = kernels(), len(x)
         ids, prob = new(HEADS, tokens, TOPK), new(HEADS, tokens, TOPK, dtype=torch.float32)
-        counts, plan = torch.zeros(HEADS, run.chunks(tokens), EXPERTS, dtype=torch.int32, device=DEVICE), new(HEADS, EXPERTS, 3)
+        chunks, length = run.shapes(tokens)
+        counts, plan = new(HEADS, chunks, EXPERTS).zero_(), new(HEADS, length, 3).zero_()
         order, weight, place = new(HEADS, tokens * TOPK), new(HEADS, tokens * TOPK, dtype=torch.float32), new(HEADS, tokens, TOPK)
         run("score", x, router, bias, ids, prob, tokens)
         run("count", ids, counts, tokens)
-        run("plan", counts, plan, tokens)
+        run("plan", counts, plan, tokens, length)
         run("place", ids, prob, counts, order, weight, place, tokens)
         return plan, order, weight, place
 

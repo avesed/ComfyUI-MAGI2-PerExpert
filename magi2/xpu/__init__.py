@@ -49,9 +49,9 @@ class Kernels:
         getattr(self.lib, f"magi2_{name}")(queue, *(ctypes.c_void_p(a.data_ptr()) if torch.is_tensor(a) else a for a in args))
 
     @staticmethod
-    def chunks(tokens):
-        """The parts that count and place want their counts in."""
-        return -(-tokens // 512)
+    def shapes(tokens):
+        """The parts that count and place want their counts in, the length of a head's plan."""
+        return -(-tokens // 512), 256
 
     def attention(self, tokens):
         return Attention(tokens)

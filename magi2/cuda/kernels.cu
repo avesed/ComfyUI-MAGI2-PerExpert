@@ -8,6 +8,7 @@ typedef long long i64;
 constexpr int D = 512, FF = 2048, HEADS = 16, EXPERTS = 256, TOPK = 8;
 constexpr int STREAMS = 4, C = 6144;                // the residual streams of a token
 constexpr int Q_HEADS = 64, KV_HEADS = 8, HEAD = 128;  // attention
+constexpr int ROUND = 256;                           // rows that a block of gemm2 takes at once
 constexpr u32 ALL = 0xFFFFFFFF;
 
 struct Matrix {        // one expert's w13 or w2
@@ -40,10 +41,14 @@ __device__ __forceinline__ float warp_sum(float v) {
   for (int s = 1; s < 32; s *= 2) v += __shfl_xor_sync(ALL, v, s);
   return v;
 }
+// v * s for |v| < 2^22, cheaper than a conversion
+__device__ __forceinline__ float times(int v, float s) { return __int_as_float(v + 0x4B400000) * s - 12582912.0f * s; }
 __device__ __forceinline__ float sigmoid(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float swiglu7(float gate, float up) {
   gate = fminf(gate, 7.0f);
-  return gate * sigmoid(1.702f * gate) * (fmaxf(fminf(up, 7.0f), -7.0f) + 1.0f);
+  float h;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(h) : "f"(0.851f * gate));  // sigmoid(2 x) = (1 + tanh(x)) / 2
+  return gate * (0.5f + 0.5f * h) * (fmaxf(fminf(up, 7.0f), -7.0f) + 1.0f);
 }
 
 // INT8 rows are kept so that a thread's part of two tensor core steps (64 columns) is one uint4: where dword i of a row is
@@ -75,42 +80,58 @@ template <> struct Code<7> { static constexpr Spec S = {4, 10, 32, 2, 36, 20, 2,
 __constant__ u32 K0[4] = {0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423};
 __constant__ u32 K1[4] = {0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37};
 
-// The 16 INT8 weights in row n of tile number `tile`, as 4 dwords
-template <int CODE>
-__device__ void decode(const u32* words, int tile, int n, u32* out) {
+// Rows of 512 INT8 weights into shared memory [SLICE, 32]; row(r): row r of the slice, tiles: tiles in a row of the matrix,
+// from: the first tile taken. A thread of the block's THREADS decodes PER pieces of 16 weights; it loads for PORTION of them before it computes.
+constexpr int SLICE = 64, WORDS = 32, PORTION = 4;
+template <int THREADS, int CODE, class F>
+__device__ void decode(const u32* words, int tiles, int from, F row, uint4* out) {
   constexpr Spec S = Code<CODE>::S;
-  constexpr int per = S.V / 4;
+  constexpr int each = S.V / 4, PER = SLICE * WORDS / THREADS;
   constexpr u32 LOW = 0x0F0F0F0F;
-  const u32* w = words + tile * S.words;
+  for (int done = 0; done < PER; done += PORTION) {
+    u32 high[PORTION], low[PORTION], fine[PORTION];
 #pragma unroll
-  for (int q = 0; q < 4; ++q) {
-    const int step = (4 * n + q) / per, bit = (step + 1) * S.stride - S.state + 32, at = bit >> 5;
-    // the stream is a ring: its last word also comes first
-    const u32 first = w[at ? at - 1 : S.coarse - 1], second = at < S.coarse ? w[at] : 0;
-    const u32 state = __funnelshift_l(second, first, bit & 31) >> (32 - S.state);
-    u32 v = state * K0[step & 3];
-    if (S.mode == U4) {
-      v = (q % per ? v >> 4 : v) & LOW;
-    } else {
-      v = (v & LOW) + (v >> 4 & LOW);
-      if (S.mode == Q3) v += state * K1[step & 3] & LOW;
+    for (int i = 0; i < PORTION; ++i) {
+      const int unit = (done + i) * THREADS + threadIdx.x, r = row(unit / WORDS), n = r % 16;
+      const u32* w = words + (r / 16 * tiles + from + unit % WORDS) * S.words;
+      // the piece's part of the stream, which is a ring: its last word also comes first
+      const int bit = (4 / each * n + 1) * S.stride - S.state + 32, at = bit >> 5;
+      const u32 a = w[at ? at - 1 : S.coarse - 1], b = w[min(at, S.coarse - 1)], c = w[min(at + 1, S.coarse - 1)];
+      high[i] = __funnelshift_l(b, a, bit), low[i] = __funnelshift_l(c, b, bit);
+      fine[i] = S.fine == 1 ? w[S.coarse + n / 2] >> n % 2 * 4 : S.fine == 2 ? w[S.coarse + n] : 0;
     }
-    if (S.fine == 1) v += (w[S.coarse + step / 8] >> step % 8 & 0x01010101) << S.delta;
-    if (S.fine == 2) v += (w[S.coarse + n] >> 2 * q & 0x03030303) << S.delta;
-    if (S.twice) v <<= 1;
-    out[q] = v + S.bias ^ 0x80808080;
+#pragma unroll
+    for (int i = 0; i < PORTION; ++i) {
+      const int unit = (done + i) * THREADS + threadIdx.x, n = row(unit / WORDS) % 16;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int step = 4 / each * n + q / each;
+        const u32 state = __funnelshift_l(low[i], high[i], q / each * S.stride) >> (32 - S.state);
+        u32 v = state * K0[step & 3];
+        if (S.mode == U4) {
+          v = (q % each ? v >> 4 : v) & LOW;
+        } else {
+          v = (v & LOW) + (v >> 4 & LOW);
+          if (S.mode == Q3) v += state * K1[step & 3] & LOW;
+        }
+        if (S.fine) v += (fine[i] >> S.fine * q & (S.fine == 1 ? 0x01010101 : 0x03030303)) << S.delta;
+        if (S.twice) v <<= 1;
+        reinterpret_cast<u32*>(out + unit / WORDS * WORDS)[place_of(unit % WORDS * 4 + q)] = v + S.bias ^ 0x80808080;
+      }
+    }
   }
 }
-__device__ __forceinline__ void decode_any(int code, const u32* words, int tile, int n, u32* out) {
+template <int THREADS, class F>
+__device__ __forceinline__ void decode_any(int code, const u32* words, int tiles, int from, F row, uint4* out) {
   switch (code) {
-    case 0: return decode<0>(words, tile, n, out);
-    case 1: return decode<1>(words, tile, n, out);
-    case 2: return decode<2>(words, tile, n, out);
-    case 3: return decode<3>(words, tile, n, out);
-    case 4: return decode<4>(words, tile, n, out);
-    case 5: return decode<5>(words, tile, n, out);
-    case 6: return decode<6>(words, tile, n, out);
-    default: return decode<7>(words, tile, n, out);
+    case 0: return decode<THREADS, 0>(words, tiles, from, row, out);
+    case 1: return decode<THREADS, 1>(words, tiles, from, row, out);
+    case 2: return decode<THREADS, 2>(words, tiles, from, row, out);
+    case 3: return decode<THREADS, 3>(words, tiles, from, row, out);
+    case 4: return decode<THREADS, 4>(words, tiles, from, row, out);
+    case 5: return decode<THREADS, 5>(words, tiles, from, row, out);
+    case 6: return decode<THREADS, 6>(words, tiles, from, row, out);
+    default: return decode<THREADS, 7>(words, tiles, from, row, out);
   }
 }
 
@@ -161,55 +182,62 @@ __device__ __forceinline__ void rotate_row(const u32* in, const u32* signs, u32*
 // ---- Grouped INT8 matrix product ----
 
 // a [rows, K] sorted by expert. GATED: gate and up halves of w13, SwiGLU7, bf16 [rows, FF]. Otherwise w2: bf16 [rows, D].
-template <int K, int SLICE, bool GATED>
+// The slice does not fit in shared memory for w2: its columns take turns there, and a job has only the rows of one round.
+template <int THREADS, int K, int M, bool GATED>  // a warp takes 16 * M rows at a time
 __device__ __forceinline__ void gemm(const Matrix* bank, const Share* plan, const uint4* a, const float* a_scale, u32* out) {
-  extern __shared__ uint4 w8[];  // [SLICE, K / 16]
+  constexpr int COLS = WORDS * 16;
   constexpr int OUT = GATED ? SLICE / 2 : SLICE, WIDE = GATED ? FF : D, SLICES = WIDE / OUT, GROUPS = SLICE / 8;
+  extern __shared__ uint4 w8[];  // [SLICE, WORDS]
   const int slice = blockIdx.x % SLICES;
   const Share job = plan[blockIdx.x / SLICES];
   if (job.rows == 0) return;
   const Matrix m = bank[job.expert];
 
-  for (int i = threadIdx.x; i < SLICE * K / 16; i += blockDim.x) {
-    const int r = i / (K / 16), c = i % (K / 16), row = slice * OUT + (r < OUT ? r : r - OUT + FF);
-    u32 v[4];
-    decode_any(m.code, m.words, row / 16 * (K / 16) + c, row % 16, v);
-#pragma unroll
-    for (int q = 0; q < 4; ++q) reinterpret_cast<u32*>(w8 + r * (K / 16))[place_of(4 * c + q)] = v[q];
-  }
-  __syncthreads();
+  auto fill = [&](int from) {  // columns from .. from + COLS
+    decode_any<THREADS>(m.code, m.words, K / 16, from / 16, [=](int r) { return slice * OUT + (r < OUT ? r : r - OUT + FF); }, w8);
+    __syncthreads();
+  };
+  if (K == COLS) fill(0);
 
   const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
-  for (int at = threadIdx.x / 32 * 32; at < job.rows; at += blockDim.x) {  // a warp takes 32 rows at a time
-    int acc[GROUPS][2][4] = {}, row[4];
-    const uint4* x[4];
-    uint4 next[4];
+  for (int at = threadIdx.x / 32 * 16 * M; K > COLS || at < job.rows; at += THREADS / 32 * 16 * M) {
+    int acc[GROUPS][M][4] = {}, row[2 * M];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      row[i] = job.first + min(at + 8 * i + g, job.rows - 1);
-      x[i] = a + i64(row[i]) * (K / 16) + t;
-      next[i] = x[i][0];
-    }
-    for (int k = 0; k < K / 16; k += 4) {
-      uint4 now[4];
+    for (int i = 0; i < 2 * M; ++i) row[i] = job.first + min(at + 8 * i + g, job.rows - 1);
+#pragma unroll 1
+    for (int from = 0; from < K; from += COLS) {
+      if (K > COLS) fill(from);
+      if (K == COLS || at < job.rows) {
+        const uint4* x[2 * M];
+        uint4 next[2 * M];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        now[i] = next[i];
-        next[i] = x[i][min(k + 4, K / 16 - 4)];  // on its way while this part is multiplied
-      }
+        for (int i = 0; i < 2 * M; ++i) {
+          x[i] = a + i64(row[i]) * (K / 16) + from / 16 + t;
+          next[i] = x[i][0];
+        }
+        for (int k = 0; k < WORDS; k += 4) {
+          uint4 now[2 * M];
 #pragma unroll
-      for (int n = 0; n < GROUPS; ++n) {
-        const uint4 w = w8[(8 * n + g) * (K / 16) + k + t];
+          for (int i = 0; i < 2 * M; ++i) {
+            now[i] = next[i];
+            next[i] = x[i][min(k + 4, WORDS - 4)];  // on its way while this part is multiplied
+          }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-          MMA("s8", acc[n][i], now[2 * i].x, now[2 * i + 1].x, now[2 * i].y, now[2 * i + 1].y, w.x, w.y);
-          MMA("s8", acc[n][i], now[2 * i].z, now[2 * i + 1].z, now[2 * i].w, now[2 * i + 1].w, w.z, w.w);
+          for (int n = 0; n < GROUPS; ++n) {
+            const uint4 w = w8[(8 * n + g) * WORDS + k + t];
+#pragma unroll
+            for (int i = 0; i < M; ++i) {
+              MMA("s8", acc[n][i], now[2 * i].x, now[2 * i + 1].x, now[2 * i].y, now[2 * i + 1].y, w.x, w.y);
+              MMA("s8", acc[n][i], now[2 * i].z, now[2 * i + 1].z, now[2 * i].w, now[2 * i + 1].w, w.z, w.w);
+            }
+          }
         }
       }
+      if (K > COLS) __syncthreads();
     }
-    float s[4];
+    float s[2 * M];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) s[i] = a_scale[row[i]] * m.step;
+    for (int i = 0; i < 2 * M; ++i) s[i] = a_scale[row[i]] * m.step;
 #pragma unroll
     for (int n = 0; n < OUT / 8; ++n) {
       const int col = slice * OUT + 8 * n + 2 * t;
@@ -217,17 +245,18 @@ __device__ __forceinline__ void gemm(const Matrix* bank, const Share* plan, cons
       float u0, u1;
       if (GATED) u0 = m.scale[FF + col], u1 = m.scale[FF + col + 1];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < 2 * M; ++i) {
         const int* v = acc[n][i / 2] + i % 2 * 2;
-        float y0 = v[0] * (s0 * s[i]), y1 = v[1] * (s1 * s[i]);
+        float y0 = times(v[0], s0 * s[i]), y1 = times(v[1], s1 * s[i]);
         if (GATED) {
           const int* u = acc[n + OUT / 8][i / 2] + i % 2 * 2;
-          y0 = swiglu7(y0, u[0] * (u0 * s[i]));
-          y1 = swiglu7(y1, u[1] * (u1 * s[i]));
+          y0 = swiglu7(y0, times(u[0], u0 * s[i]));
+          y1 = swiglu7(y1, times(u[1], u1 * s[i]));
         }
         if (at + 8 * i + g < job.rows) out[i64(row[i]) * (WIDE / 2) + col / 2] = pair(y0, y1);
       }
     }
+    if (K > COLS) return;
   }
 }
 
@@ -273,7 +302,7 @@ __global__ void score(const uint4* x, const float4* router, const float* bias, i
       p[i] = sigmoid(sum[r][i]);
       v[i] = p[i] + bias[h * EXPERTS + lane * 8 + i];
     }
-#pragma unroll 1
+#pragma unroll
     for (int k = 0; k < TOPK; ++k) {
       float top = v[0], mine = 0;
 #pragma unroll
@@ -292,11 +321,10 @@ __global__ void score(const uint4* x, const float4* router, const float* bias, i
       best[k] = __shfl_sync(ALL, mine, e / 8);
       total += best[k];
     }
-    if (lane < TOPK) {
-      const i64 at = (i64(h) * tokens + first + r) * TOPK + lane;
-      ids[at] = id[lane];
-      prob[at] = best[lane] * (5.16f / fmaxf(total, 1e-12f));
-    }
+    const i64 at = (i64(h) * tokens + first + r) * TOPK;
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k)
+      if (lane == k) ids[at + k] = id[k], prob[at + k] = best[k] * (5.16f / fmaxf(total, 1e-12f));
   }
 }
 
@@ -306,18 +334,21 @@ __global__ void count(const int* ids, int* counts, int tokens) {
   if (i < HEADS * rows) atomicAdd(counts + i / rows * EXPERTS + ids[i], 1);
 }
 
-// counts -> plan [HEADS, EXPERTS], the largest share first; counts become the first row of each expert
-__global__ void plan(int* counts, Share* plan, int tokens) {
+// counts -> plan [HEADS, `size`], zero before: the EXPERTS shares, largest first, then the same in jobs of at most ROUND rows;
+// counts become the first row of each expert
+__global__ void plan(int* counts, Share* plan, int tokens, int size) {
   int* mine = counts + blockIdx.x * EXPERTS;
   const int e = threadIdx.x, rows = mine[e];
-  int first = 0, rank = 0;
+  int first = 0, rank = 0, job = EXPERTS;
   for (int i = 0; i < EXPERTS; ++i) {
     const int n = mine[i];
     if (i < e) first += n;
-    if (n > rows || (n == rows && i < e)) ++rank;
+    if (n > rows || (n == rows && i < e)) ++rank, job += (n + ROUND - 1) / ROUND;
   }
   __syncthreads();
-  plan[blockIdx.x * EXPERTS + rank] = {e, first, rows};
+  plan += blockIdx.x * size;
+  plan[rank] = {e, first, rows};
+  for (int at = 0; at < rows; at += ROUND) plan[job++] = {e, first + at, min(ROUND, rows - at)};
   mine[e] = first;
 }
 
@@ -341,8 +372,8 @@ __global__ void gather(const uint4* a, const float* scale, const int* order, uin
 }
 
 // a [rows, D] INT8, scale [rows] -> hidden [rows, FF] bf16
-__global__ void gemm13(const Matrix* bank, const Share* plan, const uint4* a, const float* scale, u32* hidden) {
-  gemm<D, 64, true>(bank, plan, a, scale, hidden);
+__global__ __launch_bounds__(128, 3) void gemm13(const Matrix* bank, const Share* plan, const uint4* a, const float* scale, u32* hidden) {
+  gemm<128, D, 2, true>(bank, plan, a, scale, hidden);
 }
 
 // hidden, signs [FF / 32], prob [rows] -> a INT8 [rows, FF], scale [rows] times the routing weight
@@ -352,8 +383,8 @@ __global__ void rotate2(const u32* hidden, const u32* signs, const float* prob, 
 }
 
 // a [rows, FF] INT8, scale [rows] -> y [rows, D] bf16
-__global__ void gemm2(const Matrix* bank, const Share* plan, const uint4* a, const float* scale, u32* y) {
-  gemm<FF, 32, false>(bank, plan, a, scale, y);
+__global__ __launch_bounds__(256, 2) void gemm2(const Matrix* bank, const Share* plan, const uint4* a, const float* scale, u32* y) {
+  gemm<256, FF, 2, false>(bank, plan + EXPERTS, a, scale, y);
 }
 
 // place [tokens, TOPK]: where each token's rows are in y; out: head h's part of [tokens, HEADS, D] bf16
@@ -401,7 +432,7 @@ __global__ void mix_in(const u32* s, const float4* proj, const float* bias, u32*
       for (int j = 0; j < 24; ++j) h[r][j] += w[j] * v;
     }
   }
-#pragma unroll 1
+#pragma unroll
   for (int r = 0; r < N; ++r) {
     if (first + r >= tokens) return;
     const float norm = rsqrtf(warp_sum(power[r]) / ALL_C + 1e-6f);
@@ -543,107 +574,127 @@ __global__ void queries(const u32* q, const float* w, const float* rope, u32* q8
 }
 
 // Attention with INT8 q, k and v; the keys had their mean taken off. The probabilities are rounded to 8 bits per query and
-// tile of 128 keys, against the tile's largest one. Head group kv: 8 query heads that share keys and values.
-// q8 [Q_HEADS, tokens, HEAD], q_scale [Q_HEADS, tokens]; k8 [KV_HEADS, tiles * 128, HEAD], k_scale [KV_HEADS, tiles];
-// mean [KV_HEADS, HEAD]; v8 [KV_HEADS, tiles, HEAD, 128 keys], v_scale [KV_HEADS, HEAD]; sinks [Q_HEADS]: logit of the
+// tile of T keys, against the tile's largest one. Head group kv: 8 query heads that share keys and values.
+// q8 [Q_HEADS, tokens, HEAD], q_scale [Q_HEADS, tokens]; k8 [KV_HEADS, tiles * T, HEAD], k_scale [KV_HEADS, tiles];
+// mean [KV_HEADS, HEAD]; v8 [KV_HEADS, tiles, HEAD, T keys], v_scale [KV_HEADS, HEAD]; sinks [Q_HEADS]: logit of the
 // key that each head can look at instead; gate [tokens, Q_HEADS] -> out [tokens, Q_HEADS, HEAD] bf16
-__global__ void attend(const uint4* q8, const float* q_scale, const uint4* k8, const float* k_scale, const float* mean, const uint4* v8,
-                       const float* v_scale, const float* sinks, const float* gate, u32* out, int tokens, int kv) {
-  constexpr int T = 128, HEADS_PER = Q_HEADS / KV_HEADS;
+__global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q_scale, const uint4* k8, const float* k_scale, const float* mean,
+                              const uint4* v8, const float* v_scale, const float* sinks, const float* gate, u32* out, int tokens, int kv) {
+  constexpr int THREADS = 256, T = 64, HEADS_PER = Q_HEADS / KV_HEADS, BUFFER = T * HEAD / 16, WARPS = THREADS / 32;
   constexpr float LOGIT = 1.4426950408889634f / 11.313708498984761f;  // log2(e) / sqrt(HEAD)
-  extern __shared__ u32 p8[];                                       // [16 rows, T keys] in 8 bits
-  const int lane = threadIdx.x, g = lane / 4, t = lane % 4, jobs = (tokens + 15) / 16, tiles = (tokens + T - 1) / T;
-  const int h = kv * HEADS_PER + blockIdx.x / jobs, first = blockIdx.x % jobs * 16;
+  constexpr int ZERO = 0x4B400000;  // an integer added to these bits is the float ZERO_F + integer
+  constexpr float ZERO_F = 12582912.0f;
+  extern __shared__ uint4 shared[];  // two tiles of keys and values, then every warp's [16 rows, T keys] of probabilities
+  const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, warp = threadIdx.x / 32;
+  const int blocks = (tokens + WARPS * 16 - 1) / (WARPS * 16), tiles = (tokens + T - 1) / T;
+  const int h = kv * HEADS_PER + blockIdx.x / blocks, first = (blockIdx.x % blocks * WARPS + warp) * 16;
   const int row[2] = {min(first + g, tokens - 1), min(first + g + 8, tokens - 1)};
-  k8 += i64(kv) * tiles * T * (HEAD / 16);
-  v8 += i64(kv) * tiles * HEAD * (T / 16);
+  uint4* p8 = shared + 4 * BUFFER + warp * T;
+  k8 += i64(kv) * tiles * BUFFER;
+  v8 += i64(kv) * tiles * BUFFER;
+  constexpr int PART = 2 * BUFFER / THREADS;  // a thread's share of a tile
+  auto fetch = [&](int tile, uint4* part) {
+#pragma unroll
+    for (int i = 0; i < PART; ++i) part[i] = (i < PART / 2 ? k8 : v8 - BUFFER)[i64(tile) * BUFFER + i * THREADS + threadIdx.x];
+  };
+  auto keep = [&](int tile, const uint4* part) {
+#pragma unroll
+    for (int i = 0; i < PART; ++i) shared[tile % 2 * 2 * BUFFER + i * THREADS + threadIdx.x] = part[i];
+    __syncthreads();
+  };
 
-  uint4 q[2][2];
+  uint4 q[2][2];  // rows g and g + 8 in the order of the tensor cores
+  uint4* turned = shared + threadIdx.x * 4;
   float unit[2], shift[2], sum[2] = {}, o[HEAD / 8][4] = {};
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     const uint4* mine = q8 + (i64(h) * tokens + row[r]) * (HEAD / 16);
-    q[r][0] = mine[t], q[r][1] = mine[4 + t];
     unit[r] = q_scale[i64(h) * tokens + row[r]] * LOGIT;
     // what taking the mean off the keys took off the logits; a group of 4 threads adds up a row
     float s = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-      const u32 part[4] = {q[r][i].x, q[r][i].y, q[r][i].z, q[r][i].w};
+      const uint4 w = mine[4 * i + t];
+      const u32 part[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
       for (int j = 0; j < 16; ++j) s += float(int(part[j / 4] << 24 - j % 4 * 8) >> 24) * mean[kv * HEAD + i * 64 + j / 4 * 16 + t * 4 + j % 4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) reinterpret_cast<u32*>(turned + 2 * i + j / 2)[j % 2 * 2 + r] = part[j];
     }
     s += __shfl_xor_sync(ALL, s, 1);
     s += __shfl_xor_sync(ALL, s, 2);
     shift[r] = s * unit[r];
   }
+  __syncwarp();
+#pragma unroll
+  for (int i = 0; i < 4; ++i) q[i / 2][i % 2] = turned[i];
+  __syncthreads();
 
+  uint4 coming[PART];
+  fetch(0, coming);
+  keep(0, coming);
   for (int tile = 0; tile < tiles; ++tile) {
-    int s[T / 8][4] = {}, top[2] = {-(1 << 30), -(1 << 30)};
-    const uint4* k = k8 + tile * T * (HEAD / 16) + g * (HEAD / 16) + t;
+    int s[T / 8][4], top[2] = {};
+    const uint4* k = shared + tile % 2 * 2 * BUFFER + lane;
 #pragma unroll
     for (int j = 0; j < T / 8; ++j) {
-      const uint4 a = k[j * HEAD / 2], b = k[j * HEAD / 2 + 4];
-      MMA("s8", s[j], q[0][0].x, q[1][0].x, q[0][0].y, q[1][0].y, a.x, a.y);
-      MMA("s8", s[j], q[0][0].z, q[1][0].z, q[0][0].w, q[1][0].w, a.z, a.w);
-      MMA("s8", s[j], q[0][1].x, q[1][1].x, q[0][1].y, q[1][1].y, b.x, b.y);
-      MMA("s8", s[j], q[0][1].z, q[1][1].z, q[0][1].w, q[1][1].w, b.z, b.w);
-    }
+      s[j][0] = s[j][1] = s[j][2] = s[j][3] = ZERO;
 #pragma unroll
-    for (int j = 0; j < T / 8; ++j) {
+      for (int i = 0; i < 2; ++i) {
+        const uint4 b = k[(2 * j + i) * 32];
+        MMA("s8", s[j], q[i][0].x, q[i][0].y, q[i][0].z, q[i][0].w, b.x, b.y);
+        MMA("s8", s[j], q[i][1].x, q[i][1].y, q[i][1].z, q[i][1].w, b.z, b.w);
+      }
       top[0] = max(top[0], max(s[j][0], s[j][1]));
       top[1] = max(top[1], max(s[j][2], s[j][3]));
     }
-    float peak[2], a[2], b[2], total[2] = {};
+    float peak[2], a[2], b[2];
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
       top[r] = max(top[r], __shfl_xor_sync(ALL, top[r], 1));
       top[r] = max(top[r], __shfl_xor_sync(ALL, top[r], 2));
       a[r] = unit[r] * k_scale[kv * tiles + tile];
-      b[r] = -12582912.0f * a[r] - top[r] * a[r];
-      peak[r] = exp2f(top[r] * a[r] + shift[r]);
+      b[r] = -__int_as_float(top[r]) * a[r];
+      peak[r] = exp2f((__int_as_float(top[r]) - ZERO_F) * a[r] + shift[r]);
     }
 #pragma unroll
     for (int j = 0; j < T / 8; ++j)
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
-        const float x = exp2f(__int_as_float(s[j][2 * r] + 0x4B400000) * a[r] + b[r]);
-        const float y = exp2f(__int_as_float(s[j][2 * r + 1] + 0x4B400000) * a[r] + b[r]);
-        total[r] += x + y;
-        const int dword = 2 * j + t / 2;
-        reinterpret_cast<u16*>(p8)[((g + 8 * r) * (T / 4) + place_of(dword)) * 2 + t % 2] = whole(x * 255.0f) & 0xFF | (whole(y * 255.0f) & 0xFF) << 8;
+        const u32 x = whole(exp2f(__int_as_float(s[j][2 * r]) * a[r] + b[r]) * 255.0f);
+        const u32 y = whole(exp2f(__int_as_float(s[j][2 * r + 1]) * a[r] + b[r]) * 255.0f);
+        // keys 8 j + 2 t and the next one; threads that store together do not meet in a memory bank
+        reinterpret_cast<u16*>(p8 + j / 4 * 32 + (j % 2 * 2 + t / 2) * 8 + g)[(j / 2 % 2 * 2 + r) * 2 + t % 2] = x & 0xFF | (y & 0xFF) << 8;
       }
+    fetch(min(tile + 1, tiles - 1), coming);  // on its way while this tile is computed
     __syncwarp();
-    uint4 p[2][2];
-#pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      sum[r] += total[r] * peak[r];
-      p[r][0] = reinterpret_cast<uint4*>(p8)[(g + 8 * r) * (T / 16) + t];
-      p[r][1] = reinterpret_cast<uint4*>(p8)[(g + 8 * r) * (T / 16) + 4 + t];
-    }
+    const uint4 p[2] = {p8[8 * t + g], p8[32 + 8 * t + g]};
     __syncwarp();
-    const uint4* v = v8 + tile * HEAD * (T / 16) + g * (T / 16) + t;
+    auto times_p = [&](int* y, uint4 b) {
+      MMA("u8", y, p[0].x, p[0].y, p[0].z, p[0].w, b.x, b.y);
+      MMA("u8", y, p[1].x, p[1].y, p[1].z, p[1].w, b.z, b.w);
+    };
+    int n[4] = {};
+    // keys that only fill up the last tile count as 0
+    const int real = tokens - tile * T - 4 * t;
+    auto ones = [&](int from) { return real >= from + 4 ? 0x01010101u : real <= from ? 0u : 0x01010101u >> (from + 4 - real) * 8; };
+    times_p(n, make_uint4(ones(0), ones(16), ones(32), ones(48)));
+    sum[0] += float(n[0]) * peak[0];
+    sum[1] += float(n[2]) * peak[1];
+    const uint4* v = shared + (tile % 2 * 2 + 1) * BUFFER + lane;
 #pragma unroll
     for (int j = 0; j < HEAD / 8; ++j) {
-      const uint4 c = v[j * T / 2], d = v[j * T / 2 + 4];
       int y[4] = {};
-      MMA("u8", y, p[0][0].x, p[1][0].x, p[0][0].y, p[1][0].y, c.x, c.y);
-      MMA("u8", y, p[0][0].z, p[1][0].z, p[0][0].w, p[1][0].w, c.z, c.w);
-      MMA("u8", y, p[0][1].x, p[1][1].x, p[0][1].y, p[1][1].y, d.x, d.y);
-      MMA("u8", y, p[0][1].z, p[1][1].z, p[0][1].w, p[1][1].w, d.z, d.w);
-      o[j][0] += (__int_as_float(y[0] + 0x4B400000) - 12582912.0f) * peak[0];
-      o[j][1] += (__int_as_float(y[1] + 0x4B400000) - 12582912.0f) * peak[0];
-      o[j][2] += (__int_as_float(y[2] + 0x4B400000) - 12582912.0f) * peak[1];
-      o[j][3] += (__int_as_float(y[3] + 0x4B400000) - 12582912.0f) * peak[1];
+      times_p(y, v[j * 32]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) o[j][i] += float(y[i]) * peak[i / 2];
     }
+    keep(tile + 1, coming);
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    sum[r] += __shfl_xor_sync(ALL, sum[r], 1);
-    sum[r] += __shfl_xor_sync(ALL, sum[r], 2);
-    sum[r] -= (tiles * T - tokens) * exp2f(shift[r]);  // the last tile is filled up with keys and values of 0
     if (first + g + 8 * r >= tokens) continue;
-    const float f = gate[i64(row[r]) * Q_HEADS + h] / ((sum[r] + expf(sinks[h])) * 255.0f);
+    const float f = gate[i64(row[r]) * Q_HEADS + h] / (sum[r] + 255.0f * expf(sinks[h]));
 #pragma unroll
     for (int j = 0; j < HEAD / 8; ++j) {
       const int c = 8 * j + 2 * t;
