@@ -37,6 +37,16 @@ def noise(shape, seed, stream):
     return torch.randn(shape, generator=generator).to(DEVICE)
 
 
+def cubes(grid, side=4):
+    """The order that puts the video tokens of a side x side x side cube next to each other."""
+    axes = torch.meshgrid(*(torch.arange(n) for n in grid), indexing="ij")
+    key = 0
+    for of in (lambda x: x // side, lambda x: x % side):
+        for x, n in zip(axes, grid):
+            key = key * (n // side + side) + of(x)
+    return key.flatten().argsort().to(DEVICE)
+
+
 def rotary(grid, audio, text, fps):
     """[tokens, 96]: sin and cos of 12 frequencies on 4 axes - order of the parts and words, time, height, width."""
     t, h, w = grid
@@ -73,9 +83,10 @@ class Magi2:
         self.layers = [Layer(paths, lora) for paths, lora in zip(self.paths, loras)]
 
     @torch.inference_mode()
-    def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, solver="unipc", cache=False, progress=lambda done, total: None):
+    def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, solver="unipc", cache=False, sparse=None, progress=lambda done, total: None):
         """text [words, 5120], grid: latent frames, height, width; first_frame [48, 1, height, width]; ram: bytes for the
-        layers. solver: see solver.py; cache: with its jumps.
+        layers. solver: see solver.py; cache: with its jumps. sparse: for every step the share of a video token's attention below
+        which it is approximated, 0 for none.
         progress(done, total) counts layers and may raise. Returns video [48, *grid] (mean 0, variance 1) and audio
         [audio, 64] (as its decoder wants it)."""
         sizes = [math.prod(grid), audio, len(text)]
@@ -86,7 +97,7 @@ class Magi2:
         on_card = card.mem_get_info()[0] > need + sum(sizes) * 28800 + 3.7e9  # the streams, the branches' rooms, all else
         shelf = Shelf(self.paths, ram if on_card else ram - need)
         try:
-            return self.denoise(shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, on_card, progress)
+            return self.denoise(shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, sparse or [0] * steps, on_card, progress)
         finally:
             card.synchronize()
             shelf.close()
@@ -94,7 +105,7 @@ class Magi2:
             for v in self.layers:
                 v.release()
 
-    def denoise(self, shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, on_card, progress):
+    def denoise(self, shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, sparse, on_card, progress):
         routed = [v for v in self.layers if v.bank]
         self.slots = {half: routed[0].slot(half) for half in ("attention", "mlp")}
         self.copies, heads = card.Stream(), [new(max(v.bank.size for v in routed), dtype=torch.uint8) for _ in range(2)]
@@ -103,7 +114,8 @@ class Magi2:
         with safe_open(self.adapters, "pt", DEVICE) as fh:
             words = F.linear(text.to(DEVICE, torch.float32), fh.get_tensor("pre_adapter.text_embedder.weight"), fh.get_tensor("pre_adapter.text_embedder.bias"))
             adapters = {k.split("_adapter.")[1]: fh.get_tensor(k) for k in fh.keys() if "text" not in k}
-        rope, starts = rotary(grid, *sizes[1:], fps), (0, sizes[0], sum(sizes[:2]))
+        rope, starts, order = rotary(grid, *sizes[1:], fps), (0, sizes[0], sum(sizes[:2])), cubes(grid)
+        rope[:sizes[0]] = rope[order]
         streams = Streams(sizes, self.layers[0].bytes("mlp0"), bool(jumps), on_card)
         video, audio = noise((VIDEO, *grid), seed, "base_video"), noise((sizes[1], AUDIO), seed, "base_audio")
         if first_frame is not None:
@@ -115,8 +127,8 @@ class Magi2:
             t[:sizes[0]], t[sizes[0]:sizes[0] + sizes[1]] = (v.sigmas[step] for v in solvers.values())
             if first_frame is not None:  # held clean
                 video[:, :1] = first_frame
-                t[:grid[1] * grid[2]] = 0
-            rows, change = (video.flatten(1).T, audio, words), (new(sizes[0], VIDEO, dtype=torch.float32), torch.empty_like(audio))
+                t[:sizes[0]][order < grid[1] * grid[2]] = 0
+            rows, change = (video.flatten(1).T[order], audio, words), (new(sizes[0], VIDEO, dtype=torch.float32), torch.empty_like(audio))
 
             def make(s, a, b, m):
                 part = rows[m][a - starts[m]:b - starts[m]]
@@ -133,14 +145,14 @@ class Magi2:
                         change[m][first:first + len(p)] = F.linear(p * torch.rsqrt(p.square().mean(-1, keepdim=True) + 1e-6),
                                                                    adapters[f"final_linear_{('video', 'audio')[m]}.weight"])
             jump = "add" if step in jumps else "keep" if step + 1 in jumps else None
-            self.run(shelf, streams, make, take, rope, jump, lambda layer: progress(step * LAYERS + layer, steps * LAYERS))
-            video = solvers["video"].step(step, video, change[0].T.view_as(video))
+            self.run(shelf, streams, make, take, rope, jump, sparse[step], lambda layer: progress(step * LAYERS + layer, steps * LAYERS))
+            video = solvers["video"].step(step, video, change[0][order.argsort()].T.view_as(video))
             audio = solvers["audio"].step(step, audio, change[1])
         if first_frame is not None:
             video[:, :1] = first_frame
         return video.cpu(), audio.cpu() * self.stats["std"] + self.stats["mean"]
 
-    def run(self, shelf, streams, make, take, rope, jump, progress):
+    def run(self, shelf, streams, make, take, rope, jump, share, progress):
         """All layers, or with jump "add" only the dense ones. make, take and jump: see Streams.turn. Weights are copied while
         the card computes with the ones before."""
         now = lambda: card.current_stream().record_event()
@@ -163,7 +175,7 @@ class Magi2:
             fetch(i, "mlp", end)
             if layer.bank:
                 layer.bank.start(shelf.get(i)[1])
-            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp")))
+            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp")), share if i else 0)
             free = now()
             if following is None:
                 done = partial(streams.turn, take=take)

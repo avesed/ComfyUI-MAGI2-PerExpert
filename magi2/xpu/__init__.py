@@ -1,4 +1,4 @@
-"""MAGI-2's kernels on the Arc B580 (Xe2): libmagi2_experts.so, built from experts.cpp by build.sh, and Intel's INT8 attention."""
+"""MAGI-2's kernels on the Arc B580 (Xe2): libmagi2_experts.so, built by build.sh, and Intel's INT8 attention."""
 import ctypes
 import math
 from pathlib import Path
@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 HEADS, HEAD, KV_HEADS = 64, 128, 8  # attention
+BLOCK, GROUP, TEAM = 64, 512, 128   # as in attention.cpp, TEAM in queries
 
 
 @torch.compile(dynamic=True)
@@ -71,14 +72,15 @@ class Kernels:
         return torch.empty(x.shape, dtype=torch.int8, device="xpu")
 
     def attention(self, room):
-        return Attention(room)
+        return Attention(self, room)
 
 
 class Attention:
     """put() the tokens' k and v in pieces, then ready(), then run() for the q of the tokens in pieces."""
 
-    def __init__(self, room):
+    def __init__(self, run, room):
         """room: [tokens, HEADS * HEAD] bf16 to keep k and v in."""
+        self.run_kernel = run
         self.k, self.v = room.flatten()[:2 * KV_HEADS * len(room) * HEAD].view(2, KV_HEADS, len(room), HEAD)
 
     def put(self, at, k, v, k_norm, rope):
@@ -88,8 +90,25 @@ class Attention:
 
     def ready(self):
         """After the last put()."""
-        self.mean = self.k.float().mean(1, keepdim=True)
-        self.k = (self.k - self.mean).bfloat16()
+        self.mean = self.k.mean(1, keepdim=True, dtype=torch.float32)
+        self.k -= self.mean
+
+    def run_sparse(self, q, q_norm, rope, sinks, gate, video, share):
+        """As run(). Of the first `video` keys, blocks with less than this share of the attention of 128 queries count through one
+        virtual key each."""
+        rows, tokens = len(q), self.k.shape[1]
+        q = norm_rope(q.unflatten(1, (HEADS, HEAD)), q_norm, rope).contiguous()
+        middle = torch.stack([part.mean(1, dtype=torch.float32) for part in q.split(GROUP, 1)], 1).bfloat16()  # [HEADS, groups, HEAD]
+        teams, n, blocks = -(-rows // TEAM), HEADS // KV_HEADS * middle.shape[1], -(-tokens // BLOCK)
+        near_k, near_v = q.new_empty(2, KV_HEADS, n, blocks, HEAD)
+        total, bias = torch.full((2, KV_HEADS, n, -(-blocks // 16) * 16), -1e30, device="xpu")
+        self.run_kernel("glance", middle, self.k, self.v, near_k, near_v, total, bias, n, tokens, total.shape[-1])
+        top = total.amax(-1)
+        bias -= top[..., None]
+        out, self.count = q.new_empty(rows, HEADS, HEAD), torch.empty(HEADS, teams, dtype=torch.int32, device="xpu")
+        self.run_kernel("attend", q, self.k, self.v, near_k, near_v, bias, top, self.mean, sinks, gate, out, self.count, HEADS, rows, tokens,
+                        video // BLOCK, round(share * 1e6))
+        return out.flatten(1)
 
     def run(self, q, q_norm, rope, sinks, gate):
         """[n, HEADS * HEAD] bf16 for q [n, HEADS * HEAD] bf16, times gate [n, HEADS]. sinks [HEADS]: the logit each head can

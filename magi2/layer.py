@@ -33,7 +33,7 @@ class Streams:
 
     def __init__(self, sizes, weights, jumps, on_card):
         """weights: bytes that have to fit into wide. jumps: whether steps will jump over layers, see turn()."""
-        self.pieces, tokens = [], 0
+        self.pieces, self.video, tokens = [], sizes[0], 0
         for m, n in enumerate(sizes):
             self.pieces += [(a, min(a + PIECE, tokens + n), m) for a in range(tokens, tokens + n, PIECE)]
             tokens += n
@@ -180,8 +180,8 @@ class Layer:
         proj, bias = (self.small[f"{name}.{k}"].to(DEVICE, non_blocking=True) for k in ("proj.weight", "bias"))
         return F.pad(proj.view(-1, 24, STREAMS * C).transpose(1, 2), (0, 8)).contiguous(), F.pad(bias, (0, 8))
 
-    def attend(self, streams, rope, fetch, done):
-        """done(j) is called when piece j of the output is in streams.x."""
+    def attend(self, streams, rope, fetch, done, share=0):
+        """done(j) is called when piece j of the output is in streams.x. share: with it the video attends sparsely, see run_sparse."""
         run, x = kernels(), streams.x
         attention, both = run.attention(streams.wide[:len(x)]), Q_HEADS * HEAD
         for j, a, b, m, w in self.pieces("attention", streams, fetch):
@@ -193,7 +193,9 @@ class Layer:
         for j, a, b, m, w in self.pieces("attention", streams, fetch):
             y = run.norm(x[a:b], w("attention.pre_norm", m))
             gate, q = torch.sigmoid(F.linear(y.float(), w("attention.linear_g", m))), F.linear(y, w("attention.linear_qkv", m)[:both])
-            x[a:b] = F.linear(attention.run(q, w("attention.q_norm", m), rope[a:b], sinks, gate), w("attention.linear_proj", m))
+            args = q, w("attention.q_norm", m), rope[a:b], sinks, gate
+            y = attention.run(*args) if m or not share else attention.run_sparse(*args, streams.video, share)
+            x[a:b] = F.linear(y, w("attention.linear_proj", m))
             done(j)
 
     def feed(self, streams, fetch, done):
