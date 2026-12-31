@@ -1,0 +1,1146 @@
+{
+ "id": "779c3d33-994e-4ecd-af35-1eea3ce42a0e",
+ "revision": 0,
+ "last_node_id": 9,
+ "last_link_id": 10,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "CLIPLoader",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    420,
+    130
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "CLIPLoader"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "clip_name",
+     "locked": null,
+     "name": "clip_name",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "clip_name"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "type",
+     "locked": null,
+     "name": "type",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "type"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "device",
+     "locked": null,
+     "name": "device",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "device"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "CLIP",
+     "locked": null,
+     "name": "CLIP",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "CLIP",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      1
+     ]
+    }
+   ],
+   "widgets_values": [
+    "qwen35_27b_magi2_fitq2_3p5bpw.safetensors",
+    "stable_diffusion",
+    "default"
+   ],
+   "widgets_values_named": {
+    "clip_name": "qwen35_27b_magi2_fitq2_3p5bpw.safetensors",
+    "type": "stable_diffusion",
+    "device": "default"
+   }
+  },
+  {
+   "id": 2,
+   "type": "MAGI2Prompt",
+   "pos": [
+    470,
+    0
+   ],
+   "size": [
+    460,
+    560
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "MAGI2Prompt"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "clip",
+     "locked": null,
+     "name": "clip",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "CLIP",
+     "pos": null,
+     "link": 1
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "text",
+     "locked": null,
+     "name": "text",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "STRING",
+     "widget": {
+      "name": "text"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "CONDITIONING",
+     "locked": null,
+     "name": "CONDITIONING",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "CONDITIONING",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      3
+     ]
+    }
+   ],
+   "widgets_values": [
+    "# global_layer\n\ncontext:Live-action chase through a crowded night market in the rain. A bicycle courier goes after a dog that has run off with her parcel. The first frame is already at full speed.\ndescription:A ten-second chase in three shots. A brown dog with a small blue parcel in its mouth bolts down a narrow market lane. Lin, a courier in a yellow raincoat, pedals after it on a red bicycle. The dog dives under a fruit stall, a crate tips over and oranges bounce across the wet stones. Lin skids sideways through them. The dog leaps off a wooden bench, the parcel flies out of its mouth, and Lin catches it one-handed. No text, subtitles or slow motion.\n\n## aesthetics\n\nstyle:Photorealistic action cinema, 35mm, natural skin and cloth, real motion blur, water droplets on the lens edge.\ncontrast:Deep night shadows against bright stall lights.\ncolor_scheme:Warm red and amber paper lanterns, teal shadows, the yellow raincoat and red bicycle as the strongest colors.\nvisual_effects:Spray from the wheels, steam from food stalls, long lantern reflections broken up in the puddles.\n\n## audio_baseline\n\nambience:Steady rain on canvas awnings, sizzling pans and market chatter. Close, clear sound for the bicycle, the dog and the oranges. No music or narration.\n\n## video_metadata\n\nduration:10.0\naspect_ratio:16:9\n\n## lighting_baseline\n\nconditions:Night, rain. Strings of red lanterns overhead, bare bulbs under the awnings, bright backlight through the steam.\n\n## environment_baseline\n\nbackground_setting:A narrow stone-paved lane between two rows of canvas stalls: noodles on the left, fruit on the right. Shoppers with umbrellas press back to both sides.\n\n## alive_subjects_static\n\n### alive_subjects_static1\n\nsubject_id:<subject 1>\ndescription:Lin, a wiry woman aged 28 with a short black bob, a bright yellow raincoat, black trousers and red sneakers, on a red steel bicycle with a front basket.\nposition:Center of the lane, riding toward the camera.\norientation:Eyes on the dog.\n\n### alive_subjects_static2\n\nsubject_id:<subject 2>\ndescription:A lean, scruffy brown dog with one white ear and a small blue paper parcel in its mouth.\nposition:In front of the bicycle.\norientation:Running toward the camera.\n\n## camera_cinematography\n\noverall_camera_style:Fast handheld and tracking shots close to the ground. Cuts on motion. Lin and the dog stay readable at every moment.\ndefault_depth_of_field:Sharp runners, softly blurred lanterns behind.\n\n# dynamic_layer\n\n## timeline_segments\n\n### timeline_segments1\n\n#### segment_basic_info\n\ntimestamp_range:00:00.0-00:03.4\nsegment_description:SHOT 1. The dog sprints at the lens through the puddles, Lin pedalling hard right behind it.\n\n##### camera_delta\n\nfocus:The dog, then Lin behind it\ncamera_position:Low in the lane, just above the wet stones, moving backward in front of them.\ncomposition:The dog large in the lower half, Lin and the bicycle rising behind it, lanterns above.\n\n###### camera_movement\n\ntype:Races backward ahead of the dog and tilts up to Lin.\nintensity:Fast\n\n#### alive_subjects\n\n##### alive_subjects1\n\nsubject_id:<subject 1>\ntimestamp:00:00.0-00:03.4\n\n###### action\n\nprimary_action:Lin stands on the pedals and swings the bicycle left around a steaming noodle cart, ducking her head under a dripping awning. She shouts to the crowd.\n\n##### alive_subjects2\n\nsubject_id:<subject 2>\ntimestamp:00:00.0-00:03.4\n\n###### action\n\nprimary_action:The dog gallops through a puddle, ears flying, the blue parcel clamped in its teeth, and cuts sharply toward the fruit stall.\n\n#### audio\n\n##### dialogue\n\nspeaker:<subject 1>\ntimestamp:00:01.2-00:02.6\ntext:\"Coming through! Stop that dog!\"\n\n### timeline_segments2\n\n#### segment_basic_info\n\ntimestamp_range:00:03.4-00:06.8\nsegment_description:CUT to the fruit stall from the side. The dog shoots under the table, a crate tips, oranges pour out and Lin slides through them.\n\n##### camera_delta\n\nfocus:The falling crate and the bicycle's front wheel\ncamera_position:Side-on at knee height across the lane.\ncomposition:Oranges bounce toward the lens in the foreground, the red bicycle leans through the middle of the frame.\n\n###### camera_movement\n\ntype:Pans with the bicycle from left to right.\nintensity:Fast\n\n#### alive_subjects\n\n##### alive_subjects1\n\nsubject_id:<subject 1>\ntimestamp:00:03.4-00:06.8\n\n###### action\n\nprimary_action:Lin puts one red sneaker down and slides the bicycle sideways in a fan of water, wobbles between the rolling oranges, straightens up and pushes off again.\n\n##### alive_subjects2\n\nsubject_id:<subject 2>\ntimestamp:00:03.4-00:04.6\n\n###### action\n\nprimary_action:The dog vanishes under the table, knocks the leg of the stall and bursts out on the other side.\n\n#### causal_events\n\n##### causal_events1\n\nevent_id:event 1\ntimestamp_range:00:03.8-00:06.0\ntrigger:The dog bumps the leg of the stall\neffect_outcome:The top crate tips over and dozens of oranges tumble down and bounce and roll across the wet stones.\n\n#### audio\n\n##### special_audio_events\n\n###### special_audio_events1\n\ntimestamp:00:04.2\nsound_description:A wooden crate cracks on stone, a drumroll of thudding oranges, then a long wet tire skid.\nvisual_sync:The crate hits the ground and the bicycle slides\n\n### timeline_segments3\n\n#### segment_basic_info\n\ntimestamp_range:00:06.8-00:10.0\nsegment_description:CUT to behind Lin's shoulder. The dog leaps off a bench, loses the parcel in the air and Lin catches it.\n\n##### camera_delta\n\nfocus:The blue parcel in the air, then Lin's face\ncamera_position:Close behind Lin's shoulder, then swinging around to her front.\ncomposition:The dog stretched out in midair against the red lanterns, Lin's yellow arm reaching up into the frame.\n\n###### camera_movement\n\ntype:Follows close behind the bicycle, then swings around to face Lin as it stops.\nintensity:Fast, then settling\n\n#### alive_subjects\n\n##### alive_subjects1\n\nsubject_id:<subject 1>\ntimestamp:00:06.8-00:10.0\n\n###### action\n\nprimary_action:Lin rises from the saddle, stretches out one arm and snatches the spinning parcel out of the rain. She brakes to a stop, breathing hard, holds it against her chest and laughs.\n\n##### alive_subjects2\n\nsubject_id:<subject 2>\ntimestamp:00:06.8-00:10.0\n\n###### action\n\nprimary_action:The dog runs up a wooden bench and leaps off the end. It barks in midair and the parcel flies out of its mouth. It lands, spins around and wags its tail at Lin.\n\n#### audio\n\n##### special_audio_events\n\n###### special_audio_events1\n\ntimestamp:00:07.6\nsound_description:One bright bark, a paper parcel slapping into a palm, squealing brakes, then rain and Lin's laugh.\nvisual_sync:The dog barks in midair and Lin catches the parcel"
+   ],
+   "widgets_values_named": {
+    "text": "# global_layer\n\ncontext:Live-action chase through a crowded night market in the rain. A bicycle courier goes after a dog that has run off with her parcel. The first frame is already at full speed.\ndescription:A ten-second chase in three shots. A brown dog with a small blue parcel in its mouth bolts down a narrow market lane. Lin, a courier in a yellow raincoat, pedals after it on a red bicycle. The dog dives under a fruit stall, a crate tips over and oranges bounce across the wet stones. Lin skids sideways through them. The dog leaps off a wooden bench, the parcel flies out of its mouth, and Lin catches it one-handed. No text, subtitles or slow motion.\n\n## aesthetics\n\nstyle:Photorealistic action cinema, 35mm, natural skin and cloth, real motion blur, water droplets on the lens edge.\ncontrast:Deep night shadows against bright stall lights.\ncolor_scheme:Warm red and amber paper lanterns, teal shadows, the yellow raincoat and red bicycle as the strongest colors.\nvisual_effects:Spray from the wheels, steam from food stalls, long lantern reflections broken up in the puddles.\n\n## audio_baseline\n\nambience:Steady rain on canvas awnings, sizzling pans and market chatter. Close, clear sound for the bicycle, the dog and the oranges. No music or narration.\n\n## video_metadata\n\nduration:10.0\naspect_ratio:16:9\n\n## lighting_baseline\n\nconditions:Night, rain. Strings of red lanterns overhead, bare bulbs under the awnings, bright backlight through the steam.\n\n## environment_baseline\n\nbackground_setting:A narrow stone-paved lane between two rows of canvas stalls: noodles on the left, fruit on the right. Shoppers with umbrellas press back to both sides.\n\n## alive_subjects_static\n\n### alive_subjects_static1\n\nsubject_id:<subject 1>\ndescription:Lin, a wiry woman aged 28 with a short black bob, a bright yellow raincoat, black trousers and red sneakers, on a red steel bicycle with a front basket.\nposition:Center of the lane, riding toward the camera.\norientation:Eyes on the dog.\n\n### alive_subjects_static2\n\nsubject_id:<subject 2>\ndescription:A lean, scruffy brown dog with one white ear and a small blue paper parcel in its mouth.\nposition:In front of the bicycle.\norientation:Running toward the camera.\n\n## camera_cinematography\n\noverall_camera_style:Fast handheld and tracking shots close to the ground. Cuts on motion. Lin and the dog stay readable at every moment.\ndefault_depth_of_field:Sharp runners, softly blurred lanterns behind.\n\n# dynamic_layer\n\n## timeline_segments\n\n### timeline_segments1\n\n#### segment_basic_info\n\ntimestamp_range:00:00.0-00:03.4\nsegment_description:SHOT 1. The dog sprints at the lens through the puddles, Lin pedalling hard right behind it.\n\n##### camera_delta\n\nfocus:The dog, then Lin behind it\ncamera_position:Low in the lane, just above the wet stones, moving backward in front of them.\ncomposition:The dog large in the lower half, Lin and the bicycle rising behind it, lanterns above.\n\n###### camera_movement\n\ntype:Races backward ahead of the dog and tilts up to Lin.\nintensity:Fast\n\n#### alive_subjects\n\n##### alive_subjects1\n\nsubject_id:<subject 1>\ntimestamp:00:00.0-00:03.4\n\n###### action\n\nprimary_action:Lin stands on the pedals and swings the bicycle left around a steaming noodle cart, ducking her head under a dripping awning. She shouts to the crowd.\n\n##### alive_subjects2\n\nsubject_id:<subject 2>\ntimestamp:00:00.0-00:03.4\n\n###### action\n\nprimary_action:The dog gallops through a puddle, ears flying, the blue parcel clamped in its teeth, and cuts sharply toward the fruit stall.\n\n#### audio\n\n##### dialogue\n\nspeaker:<subject 1>\ntimestamp:00:01.2-00:02.6\ntext:\"Coming through! Stop that dog!\"\n\n### timeline_segments2\n\n#### segment_basic_info\n\ntimestamp_range:00:03.4-00:06.8\nsegment_description:CUT to the fruit stall from the side. The dog shoots under the table, a crate tips, oranges pour out and Lin slides through them.\n\n##### camera_delta\n\nfocus:The falling crate and the bicycle's front wheel\ncamera_position:Side-on at knee height across the lane.\ncomposition:Oranges bounce toward the lens in the foreground, the red bicycle leans through the middle of the frame.\n\n###### camera_movement\n\ntype:Pans with the bicycle from left to right.\nintensity:Fast\n\n#### alive_subjects\n\n##### alive_subjects1\n\nsubject_id:<subject 1>\ntimestamp:00:03.4-00:06.8\n\n###### action\n\nprimary_action:Lin puts one red sneaker down and slides the bicycle sideways in a fan of water, wobbles between the rolling oranges, straightens up and pushes off again.\n\n##### alive_subjects2\n\nsubject_id:<subject 2>\ntimestamp:00:03.4-00:04.6\n\n###### action\n\nprimary_action:The dog vanishes under the table, knocks the leg of the stall and bursts out on the other side.\n\n#### causal_events\n\n##### causal_events1\n\nevent_id:event 1\ntimestamp_range:00:03.8-00:06.0\ntrigger:The dog bumps the leg of the stall\neffect_outcome:The top crate tips over and dozens of oranges tumble down and bounce and roll across the wet stones.\n\n#### audio\n\n##### special_audio_events\n\n###### special_audio_events1\n\ntimestamp:00:04.2\nsound_description:A wooden crate cracks on stone, a drumroll of thudding oranges, then a long wet tire skid.\nvisual_sync:The crate hits the ground and the bicycle slides\n\n### timeline_segments3\n\n#### segment_basic_info\n\ntimestamp_range:00:06.8-00:10.0\nsegment_description:CUT to behind Lin's shoulder. The dog leaps off a bench, loses the parcel in the air and Lin catches it.\n\n##### camera_delta\n\nfocus:The blue parcel in the air, then Lin's face\ncamera_position:Close behind Lin's shoulder, then swinging around to her front.\ncomposition:The dog stretched out in midair against the red lanterns, Lin's yellow arm reaching up into the frame.\n\n###### camera_movement\n\ntype:Follows close behind the bicycle, then swings around to face Lin as it stops.\nintensity:Fast, then settling\n\n#### alive_subjects\n\n##### alive_subjects1\n\nsubject_id:<subject 1>\ntimestamp:00:06.8-00:10.0\n\n###### action\n\nprimary_action:Lin rises from the saddle, stretches out one arm and snatches the spinning parcel out of the rain. She brakes to a stop, breathing hard, holds it against her chest and laughs.\n\n##### alive_subjects2\n\nsubject_id:<subject 2>\ntimestamp:00:06.8-00:10.0\n\n###### action\n\nprimary_action:The dog runs up a wooden bench and leaps off the end. It barks in midair and the parcel flies out of its mouth. It lands, spins around and wags its tail at Lin.\n\n#### audio\n\n##### special_audio_events\n\n###### special_audio_events1\n\ntimestamp:00:07.6\nsound_description:One bright bark, a paper parcel slapping into a palm, squealing brakes, then rain and Lin's laugh.\nvisual_sync:The dog barks in midair and Lin catches the parcel"
+   }
+  },
+  {
+   "id": 3,
+   "type": "MAGI2Loader",
+   "pos": [
+    0,
+    190
+   ],
+   "size": [
+    420,
+    130
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "MAGI2Loader"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "model",
+     "locked": null,
+     "name": "model",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "model"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "lora",
+     "locked": null,
+     "name": "lora",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "lora"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "ram_gb",
+     "locked": null,
+     "name": "ram_gb",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "INT",
+     "widget": {
+      "name": "ram_gb"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "MAGI2_MODEL",
+     "locked": null,
+     "name": "MAGI2_MODEL",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "MAGI2_MODEL",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      2
+     ]
+    }
+   ],
+   "widgets_values": [
+    "MAGI-2-PerExpert-2.2bit",
+    "magi2_dmd2_v3_4-6step_WIP_g0042.safetensors",
+    0
+   ],
+   "widgets_values_named": {
+    "model": "MAGI-2-PerExpert-2.2bit",
+    "lora": "magi2_dmd2_v3_4-6step_WIP_g0042.safetensors",
+    "ram_gb": 0
+   }
+  },
+  {
+   "id": 4,
+   "type": "MAGI2Sampler",
+   "pos": [
+    980,
+    0
+   ],
+   "size": [
+    340,
+    320
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "MAGI2Sampler"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "model",
+     "locked": null,
+     "name": "model",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "MAGI2_MODEL",
+     "pos": null,
+     "link": 2
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "prompt",
+     "locked": null,
+     "name": "prompt",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "CONDITIONING",
+     "pos": null,
+     "link": 3
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "width",
+     "locked": null,
+     "name": "width",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "INT",
+     "widget": {
+      "name": "width"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "height",
+     "locked": null,
+     "name": "height",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "INT",
+     "widget": {
+      "name": "height"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "seconds",
+     "locked": null,
+     "name": "seconds",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "FLOAT",
+     "widget": {
+      "name": "seconds"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "fps",
+     "locked": null,
+     "name": "fps",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "fps"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "steps",
+     "locked": null,
+     "name": "steps",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "INT",
+     "widget": {
+      "name": "steps"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "seed",
+     "locked": null,
+     "name": "seed",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "INT",
+     "widget": {
+      "name": "seed"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "first_frame",
+     "locked": null,
+     "name": "first_frame",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "LATENT",
+     "pos": null,
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "video",
+     "locked": null,
+     "name": "video",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "LATENT",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      4
+     ]
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "audio",
+     "locked": null,
+     "name": "audio",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "LATENT",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      6
+     ]
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "fps",
+     "locked": null,
+     "name": "fps",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "FLOAT",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      9
+     ]
+    }
+   ],
+   "widgets_values": [
+    640,
+    384,
+    10,
+    "12.5",
+    6,
+    1,
+    "randomize"
+   ],
+   "widgets_values_named": {
+    "width": 640,
+    "height": 384,
+    "seconds": 10,
+    "fps": "12.5",
+    "steps": 6,
+    "seed": 1,
+    "control_after_generate": "randomize"
+   }
+  },
+  {
+   "id": 5,
+   "type": "VAELoader",
+   "pos": [
+    0,
+    380
+   ],
+   "size": [
+    420,
+    80
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "VAELoader"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "vae_name",
+     "locked": null,
+     "name": "vae_name",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "vae_name"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "VAE",
+     "locked": null,
+     "name": "VAE",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "VAE",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      5
+     ]
+    }
+   ],
+   "widgets_values": [
+    "wan2.2_vae.safetensors"
+   ],
+   "widgets_values_named": {
+    "vae_name": "wan2.2_vae.safetensors"
+   }
+  },
+  {
+   "id": 6,
+   "type": "VAEDecode",
+   "pos": [
+    1370,
+    0
+   ],
+   "size": [
+    260,
+    60
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "VAEDecode"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "samples",
+     "locked": null,
+     "name": "samples",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "LATENT",
+     "pos": null,
+     "link": 4
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "vae",
+     "locked": null,
+     "name": "vae",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "VAE",
+     "pos": null,
+     "link": 5
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "IMAGE",
+     "locked": null,
+     "name": "IMAGE",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "IMAGE",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      7
+     ]
+    }
+   ]
+  },
+  {
+   "id": 7,
+   "type": "MAGI2AudioDecode",
+   "pos": [
+    1370,
+    120
+   ],
+   "size": [
+    320,
+    80
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "MAGI2AudioDecode"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "audio",
+     "locked": null,
+     "name": "audio",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "LATENT",
+     "pos": null,
+     "link": 6
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "vae",
+     "locked": null,
+     "name": "vae",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "vae"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "AUDIO",
+     "locked": null,
+     "name": "AUDIO",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "AUDIO",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      8
+     ]
+    }
+   ],
+   "widgets_values": [
+    "ear_vae_44k.pt"
+   ],
+   "widgets_values_named": {
+    "vae": "ear_vae_44k.pt"
+   }
+  },
+  {
+   "id": 8,
+   "type": "CreateVideo",
+   "pos": [
+    1370,
+    260
+   ],
+   "size": [
+    260,
+    100
+   ],
+   "flags": {},
+   "order": 7,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {
+    "Node name for S&R": "CreateVideo"
+   },
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "images",
+     "locked": null,
+     "name": "images",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "IMAGE",
+     "pos": null,
+     "link": 7
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "fps",
+     "locked": null,
+     "name": "fps",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "FLOAT",
+     "widget": {
+      "name": "fps"
+     },
+     "link": 9
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "audio",
+     "locked": null,
+     "name": "audio",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "AUDIO",
+     "pos": null,
+     "link": 8
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "bit_depth",
+     "locked": null,
+     "name": "bit_depth",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "bit_depth"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "color_space",
+     "locked": null,
+     "name": "color_space",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "color_space"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "chroma_subsampling",
+     "locked": null,
+     "name": "chroma_subsampling",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "chroma_subsampling"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "codec",
+     "locked": null,
+     "name": "codec",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "codec"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "VIDEO",
+     "locked": null,
+     "name": "VIDEO",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "VIDEO",
+     "pos": null,
+     "slot_index": null,
+     "links": [
+      10
+     ]
+    }
+   ],
+   "widgets_values": [
+    30,
+    "auto",
+    "sRGB",
+    "auto",
+    "none"
+   ],
+   "widgets_values_named": {
+    "fps": 30,
+    "bit_depth": "auto",
+    "color_space": "sRGB",
+    "chroma_subsampling": "auto",
+    "codec": "none"
+   }
+  },
+  {
+   "id": 9,
+   "type": "SaveVideo",
+   "pos": [
+    1740,
+    0
+   ],
+   "size": [
+    520,
+    480
+   ],
+   "flags": {},
+   "order": 8,
+   "mode": 0,
+   "showAdvanced": null,
+   "properties": {},
+   "inputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "video",
+     "locked": null,
+     "name": "video",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "VIDEO",
+     "pos": null,
+     "link": 10
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "filename_prefix",
+     "locked": null,
+     "name": "filename_prefix",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "STRING",
+     "widget": {
+      "name": "filename_prefix"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "format",
+     "locked": null,
+     "name": "format",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "widget": {
+      "name": "format"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "codec",
+     "locked": null,
+     "name": "format.codec",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "widget": {
+      "name": "format.codec"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "codec",
+     "locked": null,
+     "name": "codec",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "widget": {
+      "name": "codec"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "video",
+     "locked": null,
+     "name": "video",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "VIDEO",
+     "pos": null,
+     "slot_index": null,
+     "links": null
+    }
+   ],
+   "widgets_values": [
+    "magi2",
+    "auto",
+    "auto",
+    "auto"
+   ],
+   "widgets_values_named": {
+    "filename_prefix": "magi2",
+    "format": "auto",
+    "format.codec": "auto",
+    "codec": "auto"
+   }
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "CLIP"
+  ],
+  [
+   2,
+   3,
+   0,
+   4,
+   0,
+   "MAGI2_MODEL"
+  ],
+  [
+   3,
+   2,
+   0,
+   4,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   4,
+   4,
+   0,
+   6,
+   0,
+   "LATENT"
+  ],
+  [
+   5,
+   5,
+   0,
+   6,
+   1,
+   "VAE"
+  ],
+  [
+   6,
+   4,
+   1,
+   7,
+   0,
+   "LATENT"
+  ],
+  [
+   7,
+   6,
+   0,
+   8,
+   0,
+   "IMAGE"
+  ],
+  [
+   8,
+   7,
+   0,
+   8,
+   2,
+   "AUDIO"
+  ],
+  [
+   9,
+   4,
+   2,
+   8,
+   1,
+   "FLOAT"
+  ],
+  [
+   10,
+   8,
+   0,
+   9,
+   0,
+   "VIDEO"
+  ]
+ ],
+ "floatingLinks": null,
+ "groups": [],
+ "definitions": null,
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 1,
+   "offset": [
+    0,
+    0
+   ]
+  },
+  "reroutes": null
+ },
+ "version": 0.4
+}
