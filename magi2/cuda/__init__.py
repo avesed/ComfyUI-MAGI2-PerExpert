@@ -26,7 +26,7 @@ GRID = {
     "rms_norm": (lambda *a: a[-1] // 8 + 1, 256, 0),
     "swiglu": (lambda x, out, n, width: n * width // 512 + 1, 256, 0),
     "queries": (lambda q, *a: len(q) * 8, 256, 0),
-    "attend": (lambda *a: 8 * -(-a[-2] // 128), 256, 2 * 2 * TILE * HEAD + 128 * TILE),
+    "attend": (lambda *a: 64 * -(-a[-1] // 128), 256, 2 * 2 * TILE * HEAD + 128 * TILE),
 }
 
 
@@ -56,6 +56,8 @@ class Kernels:
             raise RuntimeError("MAGI-2 needs an RTX 30 series card or newer")
         torch.cuda.synchronize()  # makes torch's context the current one
         self.driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+        self.context = ctypes.c_void_p()
+        self.driver.cuCtxGetCurrent(ctypes.byref(self.context))
         self.code = compiled((Path(__file__).parent / "kernels.cu").read_bytes(), f"{device.major}{device.minor}")
         module = ctypes.c_void_p()
         self.check(self.driver.cuModuleLoadData(ctypes.byref(module), self.code))
@@ -71,6 +73,18 @@ class Kernels:
             self.driver.cuGetErrorString(error, ctypes.byref(text))
             raise RuntimeError(f"CUDA: {text.value.decode()}")
 
+    def lock(self, size):
+        """The address of page-locked RAM."""
+        at = ctypes.c_void_p()
+        self.driver.cuCtxSetCurrent(self.context)  # every thread has its own current context
+        if self.driver.cuMemHostAlloc(ctypes.byref(at), ctypes.c_size_t(size), 0):
+            raise MemoryError(f"{size / 1e9:.1f} GB of RAM could not be page-locked; give the loader a smaller ram_gb")
+        return at.value
+
+    def unlock(self, at):
+        self.driver.cuCtxSetCurrent(self.context)
+        self.driver.cuMemFreeHost(ctypes.c_void_p(at))
+
     def __call__(self, name, *args):
         """Tensors go as addresses, integers as C ints, on torch's current stream."""
         blocks, threads, shared = GRID[name]
@@ -85,6 +99,12 @@ class Kernels:
         """The parts that count and place want their counts in, the length of a head's plan."""
         return 1, 2 * 256 + tokens * 8 // ROUND
 
+    @staticmethod
+    def rounded(x):
+        """Where the INT8 form of x [tokens, heads, D] bf16 goes: the second half of x's own rows. Results that replace x one
+        head after the other never reach a head that is still needed."""
+        return x.view(torch.int8).view(len(x), -1, x.shape[2])[:, x.shape[1]:]
+
     def norm(self, x, w):
         out = torch.empty_like(x)
         self("rms_norm", x, w, out, len(x))
@@ -95,8 +115,8 @@ class Kernels:
         self("swiglu", x, out, len(x), out.shape[1])
         return out
 
-    def attention(self, tokens):
-        return Attention(self, tokens)
+    def attention(self, room):
+        return Attention(self, room)
 
 
 def swap(x):
@@ -106,13 +126,15 @@ def swap(x):
 
 
 class Attention:
-    """put() the tokens' q, k, v in pieces, then run()."""
+    """put() the tokens' q, k, v in pieces, then ready(), then run() for the tokens in pieces."""
 
-    def __init__(self, run, tokens):
-        new = lambda *shape, dtype: torch.empty(shape, dtype=dtype, device="cuda")
-        self.run_kernel, self.tokens = run, tokens
-        self.q, self.q_scale = new(HEADS, tokens, HEAD, dtype=torch.int8), new(HEADS, tokens, dtype=torch.float32)
-        self.k, self.v = new(KV_HEADS, tokens, HEAD, dtype=torch.float32), new(KV_HEADS, tokens, HEAD, dtype=torch.bfloat16)
+    def __init__(self, run, room):
+        """room: [tokens, HEADS * HEAD] bf16 to keep them in."""
+        self.run_kernel, self.tokens = run, len(room)
+        room = room.view(torch.int8).view(2 * HEADS, self.tokens, HEAD)
+        k, v = room[HEADS:HEADS + 4 * KV_HEADS].chunk(2)
+        self.q, self.q_scale = room[:HEADS], torch.empty(HEADS, self.tokens, device="cuda")
+        self.k, self.v = (t.flatten().view(dtype).view(KV_HEADS, self.tokens, HEAD) for t, dtype in ((k, torch.float16), (v, torch.bfloat16)))
 
     def put(self, at, q, k, v, q_norm, k_norm, rope):
         """q, k, v: [n, heads * HEAD] bf16 of the tokens from `at` on; rope [n, 96] = sin, cos."""
@@ -125,17 +147,24 @@ class Attention:
         self.k[:, at:at + n] = torch.cat([a * cos - b * sin, b * cos + a * sin, rest], -1).transpose(0, 1)
         self.v[:, at:at + n] = v.reshape(n, KV_HEADS, HEAD).transpose(0, 1)
 
-    def run(self, sinks, gate):
-        """[tokens, HEADS * HEAD] bf16, times gate [tokens, HEADS]. sinks [HEADS]: the logit each head can attend to instead."""
-        fill, k, v, self.k, self.v = (0, 0, 0, -self.tokens % TILE), self.k, self.v, None, None
-        mean = k.mean(1, keepdim=True)
-        k = F.pad(k.sub_(mean), fill).view(KV_HEADS, -1, TILE, HEAD)
-        k_scale = k.abs().amax((2, 3)).clamp_(min=1e-8) / 127
-        k = swap(k.div_(k_scale[..., None, None]).round_().char())
-        v_scale = v.abs().amax(1).float().clamp_(min=1e-8) / 127
-        v = F.pad((v / v_scale[:, None]).round_().char(), fill).view(KV_HEADS, -1, TILE, HEAD)
-        v = swap(v.transpose(2, 3))
-        out = torch.empty(self.tokens, HEADS * HEAD, dtype=torch.bfloat16, device="cuda")
-        for group in range(KV_HEADS):  # a kernel each, or Windows takes a long one for a hung card
-            self.run_kernel("attend", self.q, self.q_scale, k, k_scale, mean, v, v_scale, sinks, gate, out, self.tokens, group)
+    def ready(self):
+        """After the last put(). The INT8 keys and values go where the bf16 ones were."""
+        tiles = lambda t: F.pad(t, (0, 0, 0, -self.tokens % TILE)).view(-1, TILE, HEAD)
+        self.mean = self.k.mean(1, keepdim=True, dtype=torch.float32)
+        self.v_scale = self.v.abs().amax(1).float().clamp_(min=1e-8) / 127
+        k8, v8 = (t.view(torch.int8).flatten().split(-(-self.tokens // TILE) * TILE * HEAD) for t in (self.k, self.v))
+        scales = []
+        for h in range(KV_HEADS):
+            k, v = tiles(self.k[h] - self.mean[h]), tiles(self.v[h] / self.v_scale[h])
+            scales.append(k.abs().amax((1, 2)).clamp_(min=1e-8) / 127)
+            k8[h].copy_(swap(k.div_(scales[h][:, None, None]).round_().char()).flatten())
+            v8[h].copy_(swap(v.round_().char().transpose(1, 2)).flatten())
+        self.k_scale = torch.stack(scales)
+
+    def run(self, at, sinks, gate):
+        """[n, HEADS * HEAD] bf16 for the n tokens from `at` on, times gate [n, HEADS]. sinks [HEADS]: the logit each head can
+        attend to instead."""
+        out = torch.empty(len(gate), HEADS * HEAD, dtype=torch.bfloat16, device="cuda")
+        self.run_kernel("attend", self.q, self.q_scale, self.k, self.k_scale, self.mean, self.v, self.v_scale, sinks, gate, out,
+                        self.tokens, at, len(gate))
         return out

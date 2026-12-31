@@ -420,6 +420,9 @@ void launch(sycl::queue* q, size_t groups, int threads, F f) {
 }
 
 extern "C" {
+// Page-locked RAM
+void* magi2_lock(sycl::queue* q, size_t size) { return sycl::malloc_host(size, *q); }
+void magi2_unlock(sycl::queue* q, void* at) { sycl::free(at, *q); }
 
 // x [tokens, HEADS, D] bf16, signs [HEADS, D / 32] -> a INT8 of the same shape, scale [tokens, HEADS]
 void magi2_rotate(sycl::queue* q, const bf16* x, const u32* signs, int8_t* a, float* scale, int tokens) {

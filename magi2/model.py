@@ -1,6 +1,7 @@
 """MAGI-2: text features and noise in, video and audio latents out."""
 import hashlib
 import math
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -11,14 +12,14 @@ from safetensors.torch import load_file
 from .card import DEVICE, card
 from .experts import new
 from .files import Shelf
-from .layer import BF, C, STREAMS, Layer
+from .layer import BF, C, STREAMS, Layer, room
 
 LAYERS, VIDEO, AUDIO = 40, 48, 64  # latent channels
 TIME = 64                          # channels that carry the time
 STRIDE = 4                         # frames per latent frame
 AUDIO_FPS = 44100 / 1024
 SHIFT = {"video": 7.0, "audio": 3.0}
-CHUNK = 4096                       # tokens the adapters take at once
+CHUNK = 512                        # tokens the adapters take at once
 
 
 def latent_lengths(seconds, fps):
@@ -80,6 +81,9 @@ class Magi2:
         finally:
             card.synchronize()
             shelf.close()
+            self.slots = self.room = None
+            for v in self.layers:
+                v.release()
 
     def denoise(self, shelf, text, grid, audio_len, fps, steps, seed, first_frame, progress):
         routed = [v for v in self.layers if v.bank]
@@ -91,6 +95,7 @@ class Magi2:
             words = F.linear(text.to(DEVICE, torch.float32), fh.get_tensor("pre_adapter.text_embedder.weight"), fh.get_tensor("pre_adapter.text_embedder.bias"))
             adapters = {k.split("_adapter.")[1]: fh.get_tensor(k) for k in fh.keys() if "text" not in k}
         sizes, rope = [math.prod(grid), audio_len, len(words)], rotary(grid, audio_len, len(words), fps)
+        self.room, s = room(sum(sizes), self.layers[0].bytes("mlp0")), new(sum(sizes), STREAMS * C, dtype=BF)
         video, audio = noise((VIDEO, *grid), seed, "base_video"), noise((audio_len, AUDIO), seed, "base_audio")
         if first_frame is not None:
             first_frame = first_frame.to(DEVICE, torch.float32)
@@ -101,7 +106,6 @@ class Magi2:
             if first_frame is not None:  # held clean
                 video[:, :1] = first_frame
                 t[:grid[1] * grid[2]] = 0
-            s = new(sum(sizes), STREAMS * C, dtype=BF)
             at = 0
             for rows, name in ((video.flatten(1).T, "video"), (audio, "audio")):
                 for part in rows.split(CHUNK):
@@ -115,7 +119,6 @@ class Magi2:
                 change[name] = torch.cat([F.linear(p * torch.rsqrt(p.square().mean(-1, keepdim=True) + 1e-6), adapters[f"final_linear_{name}.weight"])
                                           for p in (q.float() for q in s[at:at + n].split(CHUNK))])
                 at += n
-            del s
             video -= change["video"].T.view_as(video) * (times["video"][step] - times["video"][step + 1])
             audio -= change["audio"] * (times["audio"][step] - times["audio"][step + 1])
         if first_frame is not None:
@@ -124,8 +127,19 @@ class Magi2:
 
     def run(self, shelf, s, sizes, rope, progress):
         """All layers on the residual streams s, in place. Weights are copied while the card computes with the ones before."""
-        fetch = lambda i, half, after: self.layers[i].fetch(half, shelf.get(i)[0], self.copies, self.slots[half] if self.layers[i].bank else None, after)
         now = lambda: card.current_stream().record_event()
+
+        def fetch(i, half, after):
+            """after: when the layer before is done with the slot."""
+            if self.layers[i].bank:
+                self.layers[i].fetch(half, shelf.get(i)[0], self.copies, self.slots[half], after)
+            else:
+                bring(i, half)
+
+        def bring(i, part, memory=None):
+            """Of a dense layer. What is queued may still use the memory."""
+            self.layers[i].fetch(part, shelf.get(i)[0], self.copies, self.layers[i].slot(part, memory), now())
+
         before = now()
         fetch(0, "attention", before)
         for i, layer in enumerate(self.layers):
@@ -133,9 +147,9 @@ class Magi2:
             fetch(i, "mlp", end)
             if layer.bank:
                 layer.bank.start(shelf.get(i)[1])
-            layer.attend(s, sizes, rope)
+            layer.attend(s, sizes, rope, self.room, partial(bring, i))
             free = now()
-            layer.feed(s, sizes, lambda part: fetch(i, part, None))
+            layer.feed(s, sizes, self.room, partial(bring, i))
             shelf.used(i, self.copies.record_event())
             before.synchronize()  # the card is at most a layer behind
             before = end

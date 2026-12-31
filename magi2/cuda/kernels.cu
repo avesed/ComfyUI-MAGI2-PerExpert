@@ -138,7 +138,8 @@ __device__ __forceinline__ void decode_any(int code, const u32* words, int tiles
 // ---- Rotation and INT8 rounding of the activations ----
 
 // One row of bf16 -> sign flips, Hadamard blocks of ROT, INT8 with one scale per row. One warp.
-template <int N, int ROT>
+// SHARED: the block's warps write where others read, so they wait for each other.
+template <int N, int ROT, bool SHARED>
 __device__ __forceinline__ void rotate_row(const u32* in, const u32* signs, u32* out, float* scale, float weight) {
   constexpr int MINE = N / 32, PER = ROT / 32;  // a thread has PER neighbouring columns of each block
   const int lane = threadIdx.x % 32;
@@ -170,6 +171,7 @@ __device__ __forceinline__ void rotate_row(const u32* in, const u32* signs, u32*
   for (int i = 0; i < MINE; ++i) top = fmaxf(top, fabsf(x[i]));
   constexpr float norm = ROT == 1024 ? 0.03125f : 0.04419417382415922f;
   const float peak = fmaxf(warp_max(top) * norm, 1e-8f), mul = norm * (127.0f / peak);
+  if (SHARED) __syncthreads();
 #pragma unroll
   for (int i = 0; i < MINE; i += 4) {
     const int col = i / PER * ROT + lane * PER + i % PER;
@@ -266,7 +268,7 @@ extern "C" {
 __global__ void rotate(const u32* x, const u32* signs, u32* a, float* scale, int tokens) {
   const int h = threadIdx.x / 32;
   const i64 i = i64(blockIdx.x) * HEADS + h;
-  rotate_row<D, D>(x + i * (D / 2), signs + h * (D / 32), a + i * (D / 4), scale + i, 1.0f);
+  rotate_row<D, D, true>(x + i * (D / 2), signs + h * (D / 32), a + (i + i64(blockIdx.x) * HEADS) * (D / 4), scale + i, 1.0f);
 }
 
 // x [tokens, HEADS, D] bf16, router [HEADS, D, EXPERTS], bias [HEADS, EXPERTS] -> ids and prob [HEADS, tokens, TOPK]
@@ -367,7 +369,7 @@ __global__ void gather(const uint4* a, const float* scale, const int* order, uin
   const int i = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
   if (i >= rows) return;
   const i64 t = order[i];
-  sorted[i64(i) * (D / 16) + lane] = a[t * HEADS * (D / 16) + lane];
+  sorted[i64(i) * (D / 16) + lane] = a[t * 2 * HEADS * (D / 16) + lane];
   if (lane == 0) sorted_scale[i] = scale[t * HEADS];
 }
 
@@ -379,7 +381,7 @@ __global__ __launch_bounds__(128, 3) void gemm13(const Matrix* bank, const Share
 // hidden, signs [FF / 32], prob [rows] -> a INT8 [rows, FF], scale [rows] times the routing weight
 __global__ void rotate2(const u32* hidden, const u32* signs, const float* prob, u32* a, float* scale, int rows) {
   const i64 i = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  if (i < rows) rotate_row<FF, 1024>(hidden + i * (FF / 2), signs, a + i * (FF / 4), scale + i, prob[i]);
+  if (i < rows) rotate_row<FF, 1024, false>(hidden + i * (FF / 2), signs, a + i * (FF / 4), scale + i, prob[i]);
 }
 
 // a [rows, FF] INT8, scale [rows] -> y [rows, D] bf16
@@ -574,21 +576,21 @@ __global__ void queries(const u32* q, const float* w, const float* rope, u32* q8
 }
 
 // Attention with INT8 q, k and v; the keys had their mean taken off. The probabilities are rounded to 8 bits per query and
-// tile of T keys, against the tile's largest one. Head group kv: 8 query heads that share keys and values.
+// tile of T keys, against the tile's largest one. The queries are those of `rows` tokens from `from` on, for them:
 // q8 [Q_HEADS, tokens, HEAD], q_scale [Q_HEADS, tokens]; k8 [KV_HEADS, tiles * T, HEAD], k_scale [KV_HEADS, tiles];
 // mean [KV_HEADS, HEAD]; v8 [KV_HEADS, tiles, HEAD, T keys], v_scale [KV_HEADS, HEAD]; sinks [Q_HEADS]: logit of the
-// key that each head can look at instead; gate [tokens, Q_HEADS] -> out [tokens, Q_HEADS, HEAD] bf16
+// key that each head can look at instead; gate [rows, Q_HEADS] -> out [rows, Q_HEADS, HEAD] bf16
 __global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q_scale, const uint4* k8, const float* k_scale, const float* mean,
-                              const uint4* v8, const float* v_scale, const float* sinks, const float* gate, u32* out, int tokens, int kv) {
+                              const uint4* v8, const float* v_scale, const float* sinks, const float* gate, u32* out, int tokens, int from, int rows) {
   constexpr int THREADS = 256, T = 64, HEADS_PER = Q_HEADS / KV_HEADS, BUFFER = T * HEAD / 16, WARPS = THREADS / 32;
   constexpr float LOGIT = 1.4426950408889634f / 11.313708498984761f;  // log2(e) / sqrt(HEAD)
   constexpr int ZERO = 0x4B400000;  // an integer added to these bits is the float ZERO_F + integer
   constexpr float ZERO_F = 12582912.0f;
   extern __shared__ uint4 shared[];  // two tiles of keys and values, then every warp's [16 rows, T keys] of probabilities
   const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, warp = threadIdx.x / 32;
-  const int blocks = (tokens + WARPS * 16 - 1) / (WARPS * 16), tiles = (tokens + T - 1) / T;
-  const int h = kv * HEADS_PER + blockIdx.x / blocks, first = (blockIdx.x % blocks * WARPS + warp) * 16;
-  const int row[2] = {min(first + g, tokens - 1), min(first + g + 8, tokens - 1)};
+  const int blocks = (rows + WARPS * 16 - 1) / (WARPS * 16), tiles = (tokens + T - 1) / T;
+  const int h = blockIdx.x / blocks, kv = h / HEADS_PER, first = (blockIdx.x % blocks * WARPS + warp) * 16;
+  const int row[2] = {min(first + g, rows - 1), min(first + g + 8, rows - 1)};
   uint4* p8 = shared + 4 * BUFFER + warp * T;
   k8 += i64(kv) * tiles * BUFFER;
   v8 += i64(kv) * tiles * BUFFER;
@@ -608,8 +610,8 @@ __global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q
   float unit[2], shift[2], sum[2] = {}, o[HEAD / 8][4] = {};
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    const uint4* mine = q8 + (i64(h) * tokens + row[r]) * (HEAD / 16);
-    unit[r] = q_scale[i64(h) * tokens + row[r]] * LOGIT;
+    const uint4* mine = q8 + (i64(h) * tokens + from + row[r]) * (HEAD / 16);
+    unit[r] = q_scale[i64(h) * tokens + from + row[r]] * LOGIT;
     // what taking the mean off the keys took off the logits; a group of 4 threads adds up a row
     float s = 0;
 #pragma unroll
@@ -693,7 +695,7 @@ __global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    if (first + g + 8 * r >= tokens) continue;
+    if (first + g + 8 * r >= rows) continue;
     const float f = gate[i64(row[r]) * Q_HEADS + h] / (sum[r] + 255.0f * expf(sinks[h]));
 #pragma unroll
     for (int j = 0; j < HEAD / 8; ++j) {

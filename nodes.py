@@ -13,7 +13,7 @@ from .magi2.model import Magi2, latent_lengths
 
 folder_paths.add_model_folder_path("magi2", os.path.join(folder_paths.models_dir, "magi2"))
 Model = io.Custom("MAGI2_MODEL")
-KEEP_FREE = 10e9  # bytes of RAM left to everything else when ram_gb is 0
+KEEP_FREE = 6e9  # bytes of RAM left to everything else when ram_gb is 0
 # The start of the original's prompt; other words change the features.
 RULES = ("以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
          "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
@@ -25,6 +25,11 @@ def models():
             for name in sorted(os.listdir(root)) if os.path.isdir(os.path.join(root, name, "experts"))}
 
 
+def free_ram():
+    free = mm.get_free_memory(torch.device("cpu")) - KEEP_FREE
+    return min(free, mm.MAX_PINNED_MEMORY) if mm.MAX_PINNED_MEMORY > 0 else free
+
+
 class Loader(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -34,7 +39,7 @@ class Loader(io.ComfyNode):
             inputs=[io.Combo.Input("model", options=list(models())),
                     io.Combo.Input("lora", options=["none", *folder_paths.get_filename_list("loras")], tooltip="The 6-step LoRA, for example."),
                     io.Int.Input("ram_gb", default=0, min=0, max=2048, tooltip="RAM for the weights; what does not fit is read from disk "
-                                 "at every step. 0: all that is free but 10 GB.")],
+                                 "at every step. 0: all that is free but 6 GB.")],
             outputs=[Model.Output()])
 
     @classmethod
@@ -72,7 +77,7 @@ class Sampler(io.ComfyNode):
             inputs=[Model.Input("model"), io.Conditioning.Input("prompt"),
                     io.Int.Input("width", default=896, min=256, max=1920, step=32), io.Int.Input("height", default=512, min=256, max=1920, step=32),
                     io.Float.Input("seconds", default=5.0, min=1.0, max=15.0, step=0.5, tooltip="Clips under 5 s get a hum in the sound."),
-                    io.Combo.Input("fps", options=["12.5", "25"], tooltip="25 takes about three times as long as 12.5."),
+                    io.Combo.Input("fps", options=["12.5", "25"], tooltip="25 takes more than twice as long as 12.5."),
                     io.Int.Input("steps", default=16, min=1, max=100, tooltip="16, or 6 with the 6-step LoRA."),
                     io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
                     io.Latent.Input("first_frame", optional=True, tooltip="An image of the clip's size through VAE Encode (Wan 2.2 VAE).")],
@@ -97,7 +102,7 @@ class Sampler(io.ComfyNode):
 
         try:
             video, audio = magi2.sample(prompt[0][0][0], (frames, height // 16, width // 16), audio, fps, steps, seed,
-                                        ram or mm.get_free_memory(torch.device("cpu")) - KEEP_FREE, first_frame, progress)
+                                        ram or free_ram(), first_frame, progress)
         finally:
             mm.soft_empty_cache()
         return io.NodeOutput({"samples": space.process_out(video[None])}, {"samples": audio.T[None]}, fps)

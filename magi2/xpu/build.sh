@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compiles experts.cpp for the Arc B580 (no card needed) with icpx from Intel's oneAPI 2025.3. Usage: build.sh
+# Compiles experts.cpp for the Arc B580 (no card needed) with icpx from Intel's oneAPI 2026.1. Usage: build.sh
 # An ahead-of-time build ignores the kernels' own grf_size, so 256 registers are asked for here.
 cd "$(dirname "$0")"
 icpx -fsycl -std=c++20 -O3 -shared -fPIC -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen \

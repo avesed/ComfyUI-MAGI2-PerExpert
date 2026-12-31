@@ -28,11 +28,13 @@ def test_attention(tokens=1000):
     k = draw(tokens, KV_HEADS, HEAD) + 0.5
     q = k.repeat_interleave(Q_HEADS // KV_HEADS, 1) * 0.3 + draw(tokens, Q_HEADS, HEAD)
     rope, sinks, gate = torch.cat([angle.sin(), angle.cos()], 1), draw(Q_HEADS), torch.rand(tokens, Q_HEADS, device=DEVICE)
-    attention, ones = kernels().attention(tokens), torch.ones(HEAD, device=DEVICE)
+    attention, ones = kernels().attention(torch.empty(tokens, Q_HEADS * HEAD, dtype=BF, device=DEVICE)), torch.ones(HEAD, device=DEVICE)
     for at in range(0, tokens, 300):  # in pieces, as the layers do
         part = slice(at, at + 300)
         attention.put(at, *(t[part].flatten(1).to(BF) for t in (q, k, v)), ones, ones, rope[part])
-    out, right = attention.run(sinks, gate).float(), reference(q, k, v, rope, sinks, gate)
+    attention.ready()
+    out = torch.cat([attention.run(at, sinks, gate[at:at + 300]) for at in range(0, tokens, 300)]).float()
+    right = reference(q, k, v, rope, sinks, gate)
     error = ((out - right).norm() / right.norm()).item()
     print(f"attention differs by {error:.2%}")
     assert error < 0.03

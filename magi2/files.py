@@ -1,17 +1,25 @@
 """The model's files in page-locked RAM: as many layers as fit stay, the others are read again ahead of every use."""
+import ctypes
 import itertools
 import json
 import os
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
+
+from .card import kernels
 
 READERS, BLOCK = 8, 16 << 20  # threads that read a file, bytes they take at a time
 SPARE = 2                     # buffers that the layers which do not stay take turns in
 
 
 def locked(size):
-    return torch.empty(size, dtype=torch.uint8, pin_memory=True)
+    """Page-locked RAM. PyTorch would round the size up to a power of two and keep the RAM for itself afterwards."""
+    at = kernels().lock(size)
+    memory = (ctypes.c_uint8 * size).from_address(at)
+    weakref.finalize(memory, kernels().unlock, at)
+    return torch.frombuffer(memory, dtype=torch.uint8)
 
 
 def read(path, buffer):

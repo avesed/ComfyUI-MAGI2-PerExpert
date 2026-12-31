@@ -91,7 +91,7 @@ class Bank:
         x = x.view(tokens, HEADS, D)
         router, bias = router.view(HEADS, EXPERTS, D).transpose(1, 2).contiguous(), bias.view(HEADS, EXPERTS)
         parts = [(at, len(p), *self.route(p, router, bias)) for at, p in zip(range(0, tokens, part), x.split(part))]
-        a, scale = new(tokens, HEADS, D, dtype=torch.int8), new(tokens, HEADS, dtype=torch.float32)
+        a, scale = run.rounded(x), new(tokens, HEADS, dtype=torch.float32)
         hidden, a2 = new(rows, FF, dtype=torch.bfloat16), new(rows, FF, dtype=torch.int8)
         scale2, y = new(rows + PAD, dtype=torch.float32), new(rows, D, dtype=torch.bfloat16)
         run("rotate", x, self.signs["w13"], a, scale, tokens)
