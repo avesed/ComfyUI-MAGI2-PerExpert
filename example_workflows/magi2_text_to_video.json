@@ -278,12 +278,12 @@
    ],
    "widgets_values": [
     "MAGI-2-PerExpert-2.2bit",
-    "magi2_dmd2_v3_4-6step_WIP_g0042.safetensors",
+    "none",
     0
    ],
    "widgets_values_named": {
     "model": "MAGI-2-PerExpert-2.2bit",
-    "lora": "magi2_dmd2_v3_4-6step_WIP_g0042.safetensors",
+    "lora": "none",
     "ram_gb": 0
    }
   },
@@ -409,6 +409,23 @@
      "color_on": null,
      "dir": null,
      "label": null,
+     "localized_name": "solver",
+     "locked": null,
+     "name": "solver",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "COMBO",
+     "widget": {
+      "name": "solver"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
      "localized_name": "steps",
      "locked": null,
      "name": "steps",
@@ -435,6 +452,23 @@
      "type": "INT",
      "widget": {
       "name": "seed"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "cache",
+     "locked": null,
+     "name": "cache",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "cache"
      },
      "link": null
     },
@@ -515,18 +549,22 @@
     384,
     10,
     "12.5",
-    6,
+    "unipc",
+    8,
     1,
-    "randomize"
+    "randomize",
+    true
    ],
    "widgets_values_named": {
     "width": 640,
     "height": 384,
     "seconds": 10,
     "fps": "12.5",
-    "steps": 6,
+    "solver": "unipc",
+    "steps": 8,
     "seed": 1,
-    "control_after_generate": "randomize"
+    "control_after_generate": "randomize",
+    "cache": true
    }
   },
   {

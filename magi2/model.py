@@ -12,12 +12,14 @@ from safetensors.torch import load_file
 from .card import DEVICE, card
 from .experts import new
 from .files import Shelf
-from .layer import BF, C, STREAMS, Layer, room
+from .layer import Layer, Streams
+from .solver import SOLVERS
 
 LAYERS, VIDEO, AUDIO = 40, 48, 64  # latent channels
 TIME = 64                          # channels that carry the time
 STRIDE = 4                         # frames per latent frame
 AUDIO_FPS = 44100 / 1024
+ROPE_AUDIO_FPS = 43.066             # rounded like this in training
 SHIFT = {"video": 7.0, "audio": 3.0}
 CHUNK = 512                        # tokens the adapters take at once
 
@@ -38,7 +40,7 @@ def noise(shape, seed, stream):
 def rotary(grid, audio, text, fps):
     """[tokens, 96]: sin and cos of 12 frequencies on 4 axes - order of the parts and words, time, height, width."""
     t, h, w = grid
-    seconds = max((1 + (t - 1) * STRIDE) / fps, audio / AUDIO_FPS)
+    seconds = max((1 + (t - 1) * STRIDE) / fps, audio / ROPE_AUDIO_FPS)
     times = torch.cat([torch.zeros(1), 1 / fps + (seconds - 1 / fps) / max(t - 1, 1) * (torch.arange(t - 1) + 0.5)]) * 5
     centred = lambda n: torch.arange(n) - (n - 1) / 2
     position = torch.zeros(t * h * w + audio + text, 4)
@@ -71,21 +73,28 @@ class Magi2:
         self.layers = [Layer(paths, lora) for paths, lora in zip(self.paths, loras)]
 
     @torch.inference_mode()
-    def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, progress=lambda done, total: None):
+    def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, solver="unipc", cache=False, progress=lambda done, total: None):
         """text [words, 5120], grid: latent frames, height, width; first_frame [48, 1, height, width]; ram: bytes for the
-        layers. progress(done, total) counts layers and may raise. Returns video [48, *grid] (mean 0,
-        variance 1) and audio [audio, 64] (as its decoder wants it)."""
-        shelf = Shelf(self.paths, ram)
+        layers. solver: see solver.py; cache: with its jumps.
+        progress(done, total) counts layers and may raise. Returns video [48, *grid] (mean 0, variance 1) and audio
+        [audio, 64] (as its decoder wants it)."""
+        sizes = [math.prod(grid), audio, len(text)]
+        solver = SOLVERS[solver]
+        jumps = solver.jumps(steps) if cache else set()
+        need = Streams.bytes(sizes) * (2 if jumps else 1)
+        card.empty_cache()
+        on_card = card.mem_get_info()[0] > need + sum(sizes) * 28800 + 3.7e9  # the streams, the branches' rooms, all else
+        shelf = Shelf(self.paths, ram if on_card else ram - need)
         try:
-            return self.denoise(shelf, text, grid, audio, fps, steps, seed, first_frame, progress)
+            return self.denoise(shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, on_card, progress)
         finally:
             card.synchronize()
             shelf.close()
-            self.slots = self.room = None
+            self.slots = None
             for v in self.layers:
                 v.release()
 
-    def denoise(self, shelf, text, grid, audio_len, fps, steps, seed, first_frame, progress):
+    def denoise(self, shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, on_card, progress):
         routed = [v for v in self.layers if v.bank]
         self.slots = {half: routed[0].slot(half) for half in ("attention", "mlp")}
         self.copies, heads = card.Stream(), [new(max(v.bank.size for v in routed), dtype=torch.uint8) for _ in range(2)]
@@ -94,65 +103,78 @@ class Magi2:
         with safe_open(self.adapters, "pt", DEVICE) as fh:
             words = F.linear(text.to(DEVICE, torch.float32), fh.get_tensor("pre_adapter.text_embedder.weight"), fh.get_tensor("pre_adapter.text_embedder.bias"))
             adapters = {k.split("_adapter.")[1]: fh.get_tensor(k) for k in fh.keys() if "text" not in k}
-        sizes, rope = [math.prod(grid), audio_len, len(words)], rotary(grid, audio_len, len(words), fps)
-        self.room, s = room(sum(sizes), self.layers[0].bytes("mlp0")), new(sum(sizes), STREAMS * C, dtype=BF)
-        video, audio = noise((VIDEO, *grid), seed, "base_video"), noise((audio_len, AUDIO), seed, "base_audio")
+        rope, starts = rotary(grid, *sizes[1:], fps), (0, sizes[0], sum(sizes[:2]))
+        streams = Streams(sizes, self.layers[0].bytes("mlp0"), bool(jumps), on_card)
+        video, audio = noise((VIDEO, *grid), seed, "base_video"), noise((sizes[1], AUDIO), seed, "base_audio")
         if first_frame is not None:
             first_frame = first_frame.to(DEVICE, torch.float32)
-        times = {k: s * t / (1 + (s - 1) * t) for k, s in SHIFT.items() for t in [torch.linspace(1, 0, steps + 1)]}
+        t = solver.times(steps)
+        solvers = {k: solver(s * t / (1 + (s - 1) * t)) for k, s in SHIFT.items()}
         for step in range(steps):
             t = torch.zeros(sum(sizes), device=DEVICE)
-            t[:sizes[0]], t[sizes[0]:sizes[0] + audio_len] = times["video"][step], times["audio"][step]
+            t[:sizes[0]], t[sizes[0]:sizes[0] + sizes[1]] = (v.sigmas[step] for v in solvers.values())
             if first_frame is not None:  # held clean
                 video[:, :1] = first_frame
                 t[:grid[1] * grid[2]] = 0
-            at = 0
-            for rows, name in ((video.flatten(1).T, "video"), (audio, "audio")):
-                for part in rows.split(CHUNK):
-                    s[at:at + len(part)] = F.linear(part, adapters[f"{name}_embedder.weight"], adapters[f"{name}_embedder.bias"])
-                    at += len(part)
-            s[at:] = words
-            s[:, :TIME] = time_features(t)
-            self.run(shelf, s, sizes, rope, lambda layer: progress(step * LAYERS + layer, steps * LAYERS))
-            change, at = {}, 0
-            for name, n in zip(("video", "audio"), sizes):
-                change[name] = torch.cat([F.linear(p * torch.rsqrt(p.square().mean(-1, keepdim=True) + 1e-6), adapters[f"final_linear_{name}.weight"])
-                                          for p in (q.float() for q in s[at:at + n].split(CHUNK))])
-                at += n
-            video -= change["video"].T.view_as(video) * (times["video"][step] - times["video"][step + 1])
-            audio -= change["audio"] * (times["audio"][step] - times["audio"][step + 1])
+            rows, change = (video.flatten(1).T, audio, words), (new(sizes[0], VIDEO, dtype=torch.float32), torch.empty_like(audio))
+
+            def make(s, a, b, m):
+                part = rows[m][a - starts[m]:b - starts[m]]
+                name = ("video", "audio", None)[m]
+                for at in range(0, b - a, CHUNK):
+                    p = part[at:at + CHUNK]
+                    s[at:at + CHUNK] = F.linear(p, adapters[f"{name}_embedder.weight"], adapters[f"{name}_embedder.bias"]) if name else p
+                s[:, :TIME] = time_features(t[a:b])
+
+            def take(s, a, b, m):
+                if m < 2:
+                    for at in range(0, b - a, CHUNK):
+                        p, first = s[at:at + CHUNK].float(), a - starts[m] + at
+                        change[m][first:first + len(p)] = F.linear(p * torch.rsqrt(p.square().mean(-1, keepdim=True) + 1e-6),
+                                                                   adapters[f"final_linear_{('video', 'audio')[m]}.weight"])
+            jump = "add" if step in jumps else "keep" if step + 1 in jumps else None
+            self.run(shelf, streams, make, take, rope, jump, lambda layer: progress(step * LAYERS + layer, steps * LAYERS))
+            video = solvers["video"].step(step, video, change[0].T.view_as(video))
+            audio = solvers["audio"].step(step, audio, change[1])
         if first_frame is not None:
             video[:, :1] = first_frame
         return video.cpu(), audio.cpu() * self.stats["std"] + self.stats["mean"]
 
-    def run(self, shelf, s, sizes, rope, progress):
-        """All layers on the residual streams s, in place. Weights are copied while the card computes with the ones before."""
+    def run(self, shelf, streams, make, take, rope, jump, progress):
+        """All layers, or with jump "add" only the dense ones. make, take and jump: see Streams.turn. Weights are copied while
+        the card computes with the ones before."""
         now = lambda: card.current_stream().record_event()
 
         def fetch(i, half, after):
             """after: when the layer before is done with the slot."""
             if self.layers[i].bank:
                 self.layers[i].fetch(half, shelf.get(i)[0], self.copies, self.slots[half], after)
-            else:
-                bring(i, half)
 
         def bring(i, part, memory=None):
             """Of a dense layer. What is queued may still use the memory."""
             self.layers[i].fetch(part, shelf.get(i)[0], self.copies, self.layers[i].slot(part, memory), now())
 
-        before = now()
-        fetch(0, "attention", before)
-        for i, layer in enumerate(self.layers):
-            end = now()
+        before, mix = now(), self.layers[0].mix("attention")
+        for j in range(len(streams.pieces)):
+            streams.turn(j, mix, make=make)
+        order = [i for i, v in enumerate(self.layers) if jump != "add" or not v.bank]
+        for i, following in zip(order, order[1:] + [None]):
+            layer, end = self.layers[i], now()
             fetch(i, "mlp", end)
             if layer.bank:
                 layer.bank.start(shelf.get(i)[1])
-            layer.attend(s, sizes, rope, self.room, partial(bring, i))
+            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp")))
             free = now()
-            layer.feed(s, sizes, self.room, partial(bring, i))
+            if following is None:
+                done = partial(streams.turn, take=take)
+            else:
+                done = partial(streams.turn, mix=self.layers[following].mix("attention"), jump=jump if following == LAYERS - 2 else None)
+            layer.feed(streams, partial(bring, i), done)
+            if jump == "keep" and i == 1:
+                streams.split()
             shelf.used(i, self.copies.record_event())
             before.synchronize()  # the card is at most a layer behind
             before = end
             progress(i + 1)
-            if i + 1 < LAYERS:
-                fetch(i + 1, "attention", free)
+            if following is not None:
+                fetch(following, "attention", free)

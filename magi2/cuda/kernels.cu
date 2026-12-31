@@ -411,27 +411,33 @@ __global__ void collect(const uint4* y, const int* place, uint4* out, int tokens
 // s [tokens, STREAMS * C] bf16, proj [STREAMS * C, 32], bias [32] (24 used) -> x [tokens, C] bf16: the branch's input,
 // gates [tokens, 32]: 4 in, 4 out, the 4 x 4 mix of the streams made doubly stochastic by 20 rounds of Sinkhorn-Knopp
 __global__ void mix_in(const u32* s, const float4* proj, const float* bias, u32* x, float* gates, int tokens) {
-  constexpr int N = 4, ALL_C = STREAMS * C;  // a warp takes N tokens: they share the loads of proj
-  const int lane = threadIdx.x % 32, first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * N;
-  if (first >= tokens) return;
+  constexpr int N = 4, ALL_C = STREAMS * C, PART = 256;  // a warp takes N tokens; PART columns of proj are in shared memory at once
+  extern __shared__ float4 part[];                         // [PART, 6], a column from each of the block's threads
+  const int lane = threadIdx.x % 32, first = (blockIdx.x * (PART / 32) + threadIdx.x / 32) * N;
   const u32* mine[N];
   float h[N][24] = {}, power[N] = {};
 #pragma unroll
   for (int r = 0; r < N; ++r) mine[r] = s + i64(min(first + r, tokens - 1)) * (ALL_C / 2);
-  for (int c = lane; c < ALL_C; c += 32) {
-    float w[24];
+  for (int from = 0; from < ALL_C; from += PART) {
+    __syncthreads();
 #pragma unroll
-    for (int j = 0; j < 6; ++j) {
-      const float4 v = proj[c * 8 + j];
-      w[4 * j] = v.x, w[4 * j + 1] = v.y, w[4 * j + 2] = v.z, w[4 * j + 3] = v.w;
-    }
+    for (int j = 0; j < 6; ++j) part[threadIdx.x * 6 + j] = proj[(from + threadIdx.x) * 8 + j];
+    __syncthreads();
+    for (int c = lane; c < PART; c += 32) {
+      float w[24];
 #pragma unroll
-    for (int r = 0; r < N; ++r) {
-      const u32 two = mine[r][c / 2];
-      const float v = c % 2 ? high(two) : low(two);
-      power[r] += v * v;
+      for (int j = 0; j < 6; ++j) {
+        const float4 v = part[c * 6 + j];
+        w[4 * j] = v.x, w[4 * j + 1] = v.y, w[4 * j + 2] = v.z, w[4 * j + 3] = v.w;
+      }
 #pragma unroll
-      for (int j = 0; j < 24; ++j) h[r][j] += w[j] * v;
+      for (int r = 0; r < N; ++r) {
+        const u32 two = mine[r][(from + c) / 2];
+        const float v = c % 2 ? high(two) : low(two);
+        power[r] += v * v;
+#pragma unroll
+        for (int j = 0; j < 24; ++j) h[r][j] += w[j] * v;
+      }
     }
   }
 #pragma unroll
@@ -540,8 +546,8 @@ __global__ void swiglu(const u32* x, u32* out, int tokens, int n) {
 }
 
 // q [tokens, ALL_HEADS, HEAD] bf16, w [HEAD], rope [tokens, 96] = sin, cos -> RMS norm of each head, rotation of its first
-// 96 channels, INT8 [Q_HEADS, all, HEAD] and scale [Q_HEADS, all] from row `at` on
-__global__ void queries(const u32* q, const float* w, const float* rope, u32* q8, float* scale, int tokens, int all, int at) {
+// 96 channels, INT8 [Q_HEADS, tokens, HEAD] and scale [Q_HEADS, tokens]
+__global__ void queries(const u32* q, const float* w, const float* rope, u32* q8, float* scale, int tokens) {
   const int job = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
   const i64 h = job % Q_HEADS, i = job / Q_HEADS;
   if (i >= tokens) return;
@@ -569,19 +575,19 @@ __global__ void queries(const u32* q, const float* w, const float* rope, u32* q8
   }
   top = fmaxf(warp_max(top), 1e-8f);
   const float mul = 127.0f / top;
-  const i64 row = h * all + at + i;
+  const i64 row = h * tokens + i;
   q8[row * (HEAD / 4) + place_of(lane)] =
       whole(v[0] * mul) & 0xFF | (whole(v[1] * mul) & 0xFF) << 8 | (whole(v[2] * mul) & 0xFF) << 16 | whole(v[3] * mul) << 24;
   if (lane == 0) scale[row] = top / 127.0f;
 }
 
 // Attention with INT8 q, k and v; the keys had their mean taken off. The probabilities are rounded to 8 bits per query and
-// tile of T keys, against the tile's largest one. The queries are those of `rows` tokens from `from` on, for them:
-// q8 [Q_HEADS, tokens, HEAD], q_scale [Q_HEADS, tokens]; k8 [KV_HEADS, tiles * T, HEAD], k_scale [KV_HEADS, tiles];
+// tile of T keys, against the tile's largest one.
+// q8 [Q_HEADS, rows, HEAD], q_scale [Q_HEADS, rows]; k8 [KV_HEADS, tiles * T, HEAD], k_scale [KV_HEADS, tiles];
 // mean [KV_HEADS, HEAD]; v8 [KV_HEADS, tiles, HEAD, T keys], v_scale [KV_HEADS, HEAD]; sinks [Q_HEADS]: logit of the
 // key that each head can look at instead; gate [rows, Q_HEADS] -> out [rows, Q_HEADS, HEAD] bf16
 __global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q_scale, const uint4* k8, const float* k_scale, const float* mean,
-                              const uint4* v8, const float* v_scale, const float* sinks, const float* gate, u32* out, int tokens, int from, int rows) {
+                              const uint4* v8, const float* v_scale, const float* sinks, const float* gate, u32* out, int tokens, int rows) {
   constexpr int THREADS = 256, T = 64, HEADS_PER = Q_HEADS / KV_HEADS, BUFFER = T * HEAD / 16, WARPS = THREADS / 32;
   constexpr float LOGIT = 1.4426950408889634f / 11.313708498984761f;  // log2(e) / sqrt(HEAD)
   constexpr int ZERO = 0x4B400000;  // an integer added to these bits is the float ZERO_F + integer
@@ -610,8 +616,8 @@ __global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q
   float unit[2], shift[2], sum[2] = {}, o[HEAD / 8][4] = {};
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    const uint4* mine = q8 + (i64(h) * tokens + from + row[r]) * (HEAD / 16);
-    unit[r] = q_scale[i64(h) * tokens + from + row[r]] * LOGIT;
+    const uint4* mine = q8 + (i64(h) * rows + row[r]) * (HEAD / 16);
+    unit[r] = q_scale[i64(h) * rows + row[r]] * LOGIT;
     // what taking the mean off the keys took off the logits; a group of 4 threads adds up a row
     float s = 0;
 #pragma unroll

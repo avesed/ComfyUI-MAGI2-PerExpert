@@ -31,9 +31,10 @@ def test_attention(tokens=1000):
     attention, ones = kernels().attention(torch.empty(tokens, Q_HEADS * HEAD, dtype=BF, device=DEVICE)), torch.ones(HEAD, device=DEVICE)
     for at in range(0, tokens, 300):  # in pieces, as the layers do
         part = slice(at, at + 300)
-        attention.put(at, *(t[part].flatten(1).to(BF) for t in (q, k, v)), ones, ones, rope[part])
+        attention.put(at, *(t[part].flatten(1).to(BF) for t in (k, v)), ones, rope[part])
     attention.ready()
-    out = torch.cat([attention.run(at, sinks, gate[at:at + 300]) for at in range(0, tokens, 300)]).float()
+    out = torch.cat([attention.run(q[at:at + 300].flatten(1).to(BF), ones, rope[at:at + 300], sinks, gate[at:at + 300])
+                     for at in range(0, tokens, 300)]).float()
     right = reference(q, k, v, rope, sinks, gate)
     error = ((out - right).norm() / right.norm()).item()
     print(f"attention differs by {error:.2%}")

@@ -1,7 +1,6 @@
 """One layer: attention, then experts (layers 2-37) or a dense MLP. Tokens stay sorted by modality: video, audio, text."""
 import math
 from collections import defaultdict
-from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -9,19 +8,11 @@ from safetensors import safe_open
 
 from .card import DEVICE, card, kernels
 from .experts import Bank, new
-from .files import offsets
+from .files import locked, offsets
 
 STREAMS, C, Q_HEADS, KV_HEADS, HEAD = 4, 6144, 64, 8, 128
-PIECE = 4096  # tokens a linear layer takes at once
+PIECE = 2048  # tokens on their way through a branch at once
 BF = torch.bfloat16
-HALVES = {"attention": ("attention.", "mhc_attn."), "mlp": ("mlp.", "mhc_mlp.")}  # which weights come together. Of a
-# dense layer's, those of each modality come on their own when it is their turn: attention0, attention1, ...
-
-
-def room(tokens, weights):
-    """The two large buffers that all layers share: a branch's input and output; and the queries, keys and values, the experts'
-    tokens or a dense layer's MLP weights (bytes)."""
-    return new(tokens, C, dtype=BF), new(max(tokens, -(-weights // 16384)), 8192, dtype=BF)
 
 
 def size(shape, dtype):
@@ -35,20 +26,102 @@ def merge(w, a, b):
         rows.copy_(torch.addmm(rows.float(), part, a))
 
 
+class Streams:
+    """The residual streams [tokens, STREAMS * C], on the card or in RAM. From RAM a piece of them is on the card only while a
+    branch's output goes in and the next branch's input comes out, and travels while the card computes other pieces.
+    x [tokens, C]: a branch's input, then its output. wide [tokens, 8192]: room for the branches."""
+
+    def __init__(self, sizes, weights, jumps, on_card):
+        """weights: bytes that have to fit into wide. jumps: whether steps will jump over layers, see turn()."""
+        self.pieces, tokens = [], 0
+        for m, n in enumerate(sizes):
+            self.pieces += [(a, min(a + PIECE, tokens + n), m) for a in range(tokens, tokens + n, PIECE)]
+            tokens += n
+        self.x, self.gates = new(tokens, C, dtype=BF), new(tokens, 32, dtype=torch.float32)
+        self.wide = new(max(tokens, -(-weights // 16384)), 8192, dtype=BF)
+        take = (lambda n: new(n, dtype=torch.uint8)) if on_card else locked
+        self.all, self.kept = (take(self.bytes(sizes)).view(BF).view(tokens, -1) if on else None for on in (True, jumps))
+        self.source, self.on_card = self.all, on_card
+        if not on_card:
+            self.slots, self.changes = ([new(PIECE, STREAMS * C, dtype=BF) for _ in range(3)] if on else None for on in (True, jumps))
+            self.free = [card.current_stream().record_event()] * 3
+            self.inward, self.outward = card.Stream(), card.Stream()
+
+    @staticmethod
+    def bytes(sizes):
+        return sum(sizes) * STREAMS * C * 2
+
+    def split(self):
+        """From here on turn("keep") measures the change."""
+        self.kept, self.all = self.source, self.kept
+
+    def load(self, a, b, k, jump):
+        """The streams of the tokens a .. b, and with jump the kept change, on the card."""
+        if self.on_card:
+            s = self.all[a:b]
+            return s if self.source is self.all else s.copy_(self.source[a:b]), jump and self.kept[a:b]
+        self.inward.wait_event(self.free[k])
+        with card.stream(self.inward):
+            s = self.slots[k][:b - a].copy_(self.source[a:b], non_blocking=True)
+            change = jump and self.changes[k][:b - a].copy_(self.kept[a:b], non_blocking=True)
+        card.current_stream().wait_event(self.inward.record_event())
+        return s, change
+
+    def store(self, a, b, k, s, change):
+        if self.on_card:
+            return
+        self.outward.wait_event(card.current_stream().record_event())
+        with card.stream(self.outward):
+            self.all[a:b].copy_(s, non_blocking=True)
+            if change is not None:
+                self.kept[a:b].copy_(change, non_blocking=True)
+        self.free[k] = self.outward.record_event()
+
+    def turn(self, j, mix=None, make=None, take=None, jump=None):
+        """The streams of piece j get the last branch's output, or make(streams, a, b, m) fills them. Then the next branch's
+        input comes out of them - mix: see Layer.mix - or take(streams, a, b, m) reads them. jump "keep": their change since
+        split() is kept; "add": it is added to them, in place of the layers between."""
+        (a, b, m), k, run, change = self.pieces[j], j % 3, kernels(), None
+        x, gates = self.x[a:], self.gates[a:]
+        if make:
+            if not self.on_card:
+                card.current_stream().wait_event(self.free[k])
+            s = self.all[a:b] if self.on_card else self.slots[k][:b - a]
+            make(s, a, b, m)
+        else:
+            s, change = self.load(a, b, k, jump)
+            run("mix_out", s, x, gates, b - a)
+            if jump == "add":
+                s += change
+            elif jump == "keep":
+                torch.sub(s, change, out=change)
+        if take:
+            take(s, a, b, m)
+        else:
+            proj, bias = mix
+            run("mix_in", s, proj[m % len(proj)], bias, x, gates, b - a)
+        self.store(a, b, k, s, change if jump == "keep" else None)
+        if j + 1 == len(self.pieces):
+            self.source = self.all
+
+
 class Layer:
     def __init__(self, files, lora):
         """files: trunk, and experts of a routed layer. lora: name -> (A, B) of this layer's weights."""
         self.bank, self.lora, start = Bank(files[1]) if len(files) > 1 else None, lora, offsets(files[0])
-        self.at, self.w, self.ready = defaultdict(dict), {}, {}
+        self.at, self.w, self.ready, self.small = defaultdict(dict), {}, {}, {}  # at: the weights that come to the card
+        # together: "attention" and "mlp"; of a dense layer those of a modality at a time: attention0, attention1, ...
         with safe_open(files[0], "pt") as fh:
             for k in fh.keys():
                 s, name = fh.get_slice(k), k.split(".", 3)[3]
-                half = next(h for h, starts in HALVES.items() if name.startswith(starts))
-                (rows, *rest), dtype = s.get_shape(), {"F32": torch.float32, "BF16": BF}[s.get_dtype()]
-                split = 1 if self.bank or name.startswith("mhc") or name == "attention.sinks" else 3
+                if name.startswith("mhc") or name == "attention.sinks":
+                    t = fh.get_tensor(k)
+                    self.small[name] = locked(t.nbytes).view(t.dtype).view(t.shape).copy_(t)
+                    continue
+                (rows, *rest), dtype, split = s.get_shape(), {"F32": torch.float32, "BF16": BF}[s.get_dtype()], 1 if self.bank else 3
                 for m in range(split):
                     at = start[k] + m * rows // split * math.prod(rest) * dtype.itemsize
-                    self.at[half if split == 1 else f"{half}{m}"][name] = at, (rows // split, *rest), dtype
+                    self.at[name.split(".")[0] + ("" if self.bank else str(m))][name] = at, (rows // split, *rest), dtype
 
     def bytes(self, part):
         return sum(size(shape, dtype) for _, shape, dtype in self.at[part].values())
@@ -70,7 +143,7 @@ class Layer:
                 w[k].copy_(data[at:at + w[k].nbytes].view(dtype).view(w[k].shape), non_blocking=True)
             for k in self.lora.keys() & w.keys():
                 a, b = (t.to(DEVICE, torch.float32) for t in self.lora[k])
-                merge(w[k], a, b.chunk(3)[int(part[-1])] if part[-1].isdigit() else b)
+                merge(w[k], a, b if self.bank else b.chunk(3)[int(part[-1])])
         self.ready[part] = copies.record_event()
 
     def release(self):
@@ -79,75 +152,67 @@ class Layer:
         if self.bank:
             self.bank.slots = self.bank.data = None
 
-    def weights(self, half):
+    def weights(self, part):
         """name, modality -> weight. A weight with a row block per modality has three, any other one is for all."""
-        card.current_stream().wait_event(self.ready[half])
+        card.current_stream().wait_event(self.ready[part])
 
         def get(name, m=None):
-            w = self.w[half]
+            w = self.w[part]
             t = w[f"{name}.weight" if f"{name}.weight" in w else name]
-            own = self.bank and name.startswith(("mlp.pre_norm", "mlp.modality"))
-            return t.chunk(3)[m] if own else t
+            return t.chunk(3)[m] if self.bank and name.startswith(("mlp.pre_norm", "mlp.modality")) else t
         return get
 
-    def pieces(self, half, sizes, fetch):
-        """(first token, end, modality, weights): at most PIECE tokens of one modality."""
-        at, w = 0, self.weights(half)
-        for m, n in enumerate(sizes):
-            if not self.bank:
-                fetch(f"{half}{m}")
-                w = self.weights(f"{half}{m}")
-            for i in range(0, n, PIECE):
-                yield at + i, at + min(i + PIECE, n), m, w
-            self.w.pop(f"{half}{m}", None)
-            at += n
+    def pieces(self, half, streams, fetch):
+        """(number, first token, end, modality, weights) of every piece. fetch(part) brings a part of a dense layer's weights."""
+        part, w = None, self.weights(half) if self.bank else None
+        for j, (a, b, m) in enumerate(streams.pieces):
+            if not self.bank and part != f"{half}{m}":
+                self.w.pop(part, None)
+                part = f"{half}{m}"
+                fetch(part)
+                w = self.weights(part)
+            yield j, a, b, m, w
+        self.w.pop(part, None)
 
-    def branch(self, s, sizes, half, name, fn, x):
-        """The hyper-connection around fn: its input x is mixed from the residual streams s, its output into them, in place."""
-        run, w, gates, at = kernels(), self.weights(half), new(len(s), 32, dtype=torch.float32), 0
-        proj, bias = F.pad(w(f"{name}.proj").view(-1, 24, STREAMS * C).transpose(1, 2), (0, 8)).contiguous(), F.pad(w(f"{name}.bias"), (0, 8))
-        for p, n in zip(proj, sizes if len(proj) > 1 else [len(s)]):
-            run("mix_in", s[at:], p, bias, x[at:], gates[at:], n)
-            at += n
-        fn(x)
-        run("mix_out", s, x, gates, len(s))
-        del self.w[half]
+    def mix(self, half):
+        """The weights with which the input of half this layer comes out of the streams: of each modality or of all, and the bias."""
+        name = {"attention": "mhc_attn", "mlp": "mhc_mlp"}[half]
+        proj, bias = (self.small[f"{name}.{k}"].to(DEVICE, non_blocking=True) for k in ("proj.weight", "bias"))
+        return F.pad(proj.view(-1, 24, STREAMS * C).transpose(1, 2), (0, 8)).contiguous(), F.pad(bias, (0, 8))
 
-    def attend(self, s, sizes, rope, room, fetch):
-        """room: see room(). fetch(part, memory) brings a part of a dense layer's weights."""
-        def fn(x):
-            run, gate = kernels(), new(len(x), Q_HEADS, dtype=torch.float32)
-            attention = run.attention(room[1][:len(x)])
-            for a, b, m, w in self.pieces("attention", sizes, fetch):
-                y = run.norm(x[a:b], w("attention.pre_norm", m))
-                gate[a:b] = torch.sigmoid(F.linear(y.float(), w("attention.linear_g", m)))
-                q, k, v = F.linear(y, w("attention.linear_qkv", m)).split([Q_HEADS * HEAD, KV_HEADS * HEAD, KV_HEADS * HEAD], 1)
-                attention.put(a, q, k, v, w("attention.q_norm", m), w("attention.k_norm", m), rope[a:b])
-            del y, q, k, v
-            attention.ready()
-            sinks = self.weights("attention")("attention.sinks")
-            for a, b, m, w in self.pieces("attention", sizes, fetch):
-                x[a:b] = F.linear(attention.run(a, sinks, gate[a:b]), w("attention.linear_proj", m))
-        self.branch(s, sizes, "attention", "mhc_attn", fn, room[0])
+    def attend(self, streams, rope, fetch, done):
+        """done(j) is called when piece j of the output is in streams.x."""
+        run, x = kernels(), streams.x
+        attention, both = run.attention(streams.wide[:len(x)]), Q_HEADS * HEAD
+        for j, a, b, m, w in self.pieces("attention", streams, fetch):
+            k, v = F.linear(run.norm(x[a:b], w("attention.pre_norm", m)), w("attention.linear_qkv", m)[both:]).chunk(2, 1)
+            attention.put(a, k, v, w("attention.k_norm", m), rope[a:b])
+        del k, v
+        attention.ready()
+        sinks = self.small["attention.sinks"].to(DEVICE, non_blocking=True)
+        for j, a, b, m, w in self.pieces("attention", streams, fetch):
+            y = run.norm(x[a:b], w("attention.pre_norm", m))
+            gate, q = torch.sigmoid(F.linear(y.float(), w("attention.linear_g", m))), F.linear(y, w("attention.linear_qkv", m)[:both])
+            x[a:b] = F.linear(attention.run(q, w("attention.q_norm", m), rope[a:b], sinks, gate), w("attention.linear_proj", m))
+            done(j)
 
-    def feed(self, s, sizes, room, fetch):
-        fn = self.routed if self.bank else self.dense
-        self.branch(s, sizes, "mlp", "mhc_mlp", partial(fn, sizes, partial(fetch, memory=room[1]), room[1][:len(s)]), room[0])
-
-    def dense(self, sizes, fetch, _, x):
-        run = kernels()
-        for a, b, m, w in self.pieces("mlp", sizes, fetch):
-            for y in x[a:b].split(PIECE // 2):
-                y.copy_(F.linear(run.swiglu7(F.linear(run.norm(y, w("mlp.pre_norm", m)), w("mlp.gate_up_proj", m))), w("mlp.down_proj", m)))
-
-    def routed(self, sizes, fetch, latent, x):
-        run = kernels()
-        for a, b, m, w in self.pieces("mlp", sizes, fetch):
+    def feed(self, streams, fetch, done):
+        """As attend()."""
+        run, x = kernels(), streams.x
+        if not self.bank:
+            for j, a, b, m, w in self.pieces("mlp", streams, lambda part: fetch(part, streams.wide)):
+                y = run.swiglu7(F.linear(run.norm(x[a:b], w("mlp.pre_norm", m)), w("mlp.gate_up_proj", m)))
+                x[a:b] = F.linear(y, w("mlp.down_proj", m))
+                done(j)
+            return
+        latent = streams.wide[:len(x)]
+        for j, a, b, m, w in self.pieces("mlp", streams, fetch):
             x[a:b] = run.norm(x[a:b], w("mlp.pre_norm", m))
             latent[a:b] = F.linear(x[a:b], w("mlp.split_linear"))
         latent = self.bank(latent, w("mlp.moe_mlp.router"), w("mlp.moe_mlp.router.expert_bias"))
-        for a, b, m, w in self.pieces("mlp", sizes, fetch):
+        for j, a, b, m, w in self.pieces("mlp", streams, fetch):
             y = F.linear(latent[a:b], w("mlp.merge_linear"))
             for kind in ("shared", "modality"):
                 y += F.linear(run.swiglu7(F.linear(x[a:b], w(f"mlp.{kind}_gate_up_proj", m))), w(f"mlp.{kind}_down_proj", m))
             x[a:b] = y
+            done(j)

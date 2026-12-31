@@ -10,6 +10,7 @@ from comfy_api.latest import ComfyExtension, io
 
 from .magi2 import audio as sound
 from .magi2.model import Magi2, latent_lengths
+from .magi2.solver import SOLVERS
 
 folder_paths.add_model_folder_path("magi2", os.path.join(folder_paths.models_dir, "magi2"))
 Model = io.Custom("MAGI2_MODEL")
@@ -75,16 +76,19 @@ class Sampler(io.ComfyNode):
             node_id="MAGI2Sampler", display_name="MAGI-2 Sampler", category="MAGI-2",
             description="Makes the picture and sound latents of a clip.",
             inputs=[Model.Input("model"), io.Conditioning.Input("prompt"),
-                    io.Int.Input("width", default=896, min=256, max=1920, step=32), io.Int.Input("height", default=512, min=256, max=1920, step=32),
+                    io.Int.Input("width", default=896, min=256, max=1920, step=16), io.Int.Input("height", default=512, min=256, max=1920, step=16),
                     io.Float.Input("seconds", default=5.0, min=1.0, max=15.0, step=0.5, tooltip="Clips under 5 s get a hum in the sound."),
                     io.Combo.Input("fps", options=["12.5", "25"], tooltip="25 takes more than twice as long as 12.5."),
-                    io.Int.Input("steps", default=16, min=1, max=100, tooltip="16, or 6 with the 6-step LoRA."),
+                    io.Combo.Input("solver", options=list(SOLVERS), tooltip="unipc: 8 steps. euler: 16 steps as the original, or 6 with the 6-step LoRA."),
+                    io.Int.Input("steps", default=8, min=1, max=100),
                     io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
+                    io.Boolean.Input("cache", default=True, tooltip="The last quarter of unipc's steps skip the experts: a fifth faster, hardly "
+                                     "different. euler: six of 16 steps, a third faster, slightly different."),
                     io.Latent.Input("first_frame", optional=True, tooltip="An image of the clip's size through VAE Encode (Wan 2.2 VAE).")],
             outputs=[io.Latent.Output(display_name="video"), io.Latent.Output(display_name="audio"), io.Float.Output(display_name="fps")])
 
     @classmethod
-    def execute(cls, model, prompt, width, height, seconds, fps, steps, seed, first_frame=None):
+    def execute(cls, model, prompt, width, height, seconds, fps, solver, steps, seed, cache, first_frame=None):
         (magi2, ram), fps = model, float(fps)
         frames, audio = latent_lengths(seconds, fps)
         space = comfy.latent_formats.Wan22()
@@ -93,7 +97,6 @@ class Sampler(io.ComfyNode):
             if first_frame.shape[2:] != (height // 16, width // 16):
                 raise ValueError(f"first_frame has to be {width} x {height}")
         mm.unload_all_models()
-        mm.soft_empty_cache()
         bar = comfy.utils.ProgressBar(1)
 
         def progress(done, total):
@@ -102,7 +105,7 @@ class Sampler(io.ComfyNode):
 
         try:
             video, audio = magi2.sample(prompt[0][0][0], (frames, height // 16, width // 16), audio, fps, steps, seed,
-                                        ram or free_ram(), first_frame, progress)
+                                        ram or free_ram(), first_frame, solver, cache, progress)
         finally:
             mm.soft_empty_cache()
         return io.NodeOutput({"samples": space.process_out(video[None])}, {"samples": audio.T[None]}, fps)

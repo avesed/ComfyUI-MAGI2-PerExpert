@@ -43,6 +43,7 @@ class Kernels:
         self.lib = ctypes.CDLL(str(Path(__file__).parent / "libmagi2_experts.so"))
         self.lib.magi2_lock.restype = ctypes.c_void_p
         self.norm, self.swiglu7 = rms_norm, swiglu7
+        torch.backends.mkldnn.deterministic = True  # the same seed gives the same clip
 
     def __call__(self, name, *args):
         """Tensors go as addresses, integers as C ints, on torch's current queue."""
@@ -74,30 +75,27 @@ class Kernels:
 
 
 class Attention:
-    """put() the tokens' q, k, v in pieces, then ready(), then run() for the tokens in pieces."""
+    """put() the tokens' k and v in pieces, then ready(), then run() for the q of the tokens in pieces."""
 
     def __init__(self, room):
-        """room: [tokens, HEADS * HEAD] bf16 to keep q in."""
-        self.q = room.view(HEADS, len(room), HEAD)
-        self.k, self.v = (torch.empty(KV_HEADS, len(room), HEAD, dtype=torch.bfloat16, device="xpu") for _ in range(2))
+        """room: [tokens, HEADS * HEAD] bf16 to keep k and v in."""
+        self.k, self.v = room.flatten()[:2 * KV_HEADS * len(room) * HEAD].view(2, KV_HEADS, len(room), HEAD)
 
-    def put(self, at, q, k, v, q_norm, k_norm, rope):
-        """q, k, v: [n, heads * HEAD] bf16 of the tokens from `at` on; rope [n, 96] = sin, cos."""
-        here = slice(at, at + len(q))
-        self.q[:, here] = norm_rope(q.unflatten(1, (HEADS, HEAD)), q_norm, rope)
-        self.k[:, here] = norm_rope(k.unflatten(1, (KV_HEADS, HEAD)), k_norm, rope)
-        self.v[:, here] = v.unflatten(1, (KV_HEADS, HEAD)).transpose(0, 1)
+    def put(self, at, k, v, k_norm, rope):
+        """k, v: [n, KV_HEADS * HEAD] bf16 of the tokens from `at` on; rope [n, 96] = sin, cos."""
+        self.k[:, at:at + len(k)] = norm_rope(k.unflatten(1, (KV_HEADS, HEAD)), k_norm, rope)
+        self.v[:, at:at + len(k)] = v.unflatten(1, (KV_HEADS, HEAD)).transpose(0, 1)
 
     def ready(self):
         """After the last put()."""
         self.mean = self.k.float().mean(1, keepdim=True)
         self.k = (self.k - self.mean).bfloat16()
 
-    def run(self, at, sinks, gate):
-        """[n, HEADS * HEAD] bf16 for the n tokens from `at` on, times gate [n, HEADS]. sinks [HEADS]: the logit each head can
+    def run(self, q, q_norm, rope, sinks, gate):
+        """[n, HEADS * HEAD] bf16 for q [n, HEADS * HEAD] bf16, times gate [n, HEADS]. sinks [HEADS]: the logit each head can
         attend to instead."""
         import auto_round_kernel
 
-        q = self.q[:, at:at + len(gate)].contiguous()
+        q = norm_rope(q.unflatten(1, (HEADS, HEAD)), q_norm, rope).contiguous()
         out, lse = auto_round_kernel.sagev1(q[None], self.k[None], self.v[None], enable_gqa=True, smooth_k=False, return_lse=True)
         return gated(out[0], lse[0], q, self.mean.repeat_interleave(HEADS // KV_HEADS, 0), sinks, gate)

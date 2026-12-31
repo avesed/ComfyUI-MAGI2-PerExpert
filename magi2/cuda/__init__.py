@@ -21,7 +21,7 @@ GRID = {
     "rotate2": (lambda *a: a[-1] // 8 + 1, 256, 0),
     "gemm2": (lambda bank, plan, *a: (len(plan) - 256) * 8, 256, 64 * 512),
     "collect": (lambda *a: a[-1] // 8 + 1, 256, 0),
-    "mix_in": (lambda *a: a[-1] // 32 + 1, 256, 0),
+    "mix_in": (lambda *a: a[-1] // 32 + 1, 256, 256 * 6 * 16),
     "mix_out": (lambda *a: a[-1] // 8 + 1, 256, 0),
     "rms_norm": (lambda *a: a[-1] // 8 + 1, 256, 0),
     "swiglu": (lambda x, out, n, width: n * width // 512 + 1, 256, 0),
@@ -126,20 +126,17 @@ def swap(x):
 
 
 class Attention:
-    """put() the tokens' q, k, v in pieces, then ready(), then run() for the tokens in pieces."""
+    """put() the tokens' k and v in pieces, then ready(), then run() for the q of the tokens in pieces."""
 
     def __init__(self, run, room):
-        """room: [tokens, HEADS * HEAD] bf16 to keep them in."""
+        """room: [tokens, HEADS * HEAD] bf16 to keep k and v in."""
         self.run_kernel, self.tokens = run, len(room)
-        room = room.view(torch.int8).view(2 * HEADS, self.tokens, HEAD)
-        k, v = room[HEADS:HEADS + 4 * KV_HEADS].chunk(2)
-        self.q, self.q_scale = room[:HEADS], torch.empty(HEADS, self.tokens, device="cuda")
-        self.k, self.v = (t.flatten().view(dtype).view(KV_HEADS, self.tokens, HEAD) for t, dtype in ((k, torch.float16), (v, torch.bfloat16)))
+        k, v = room.flatten()[:2 * KV_HEADS * self.tokens * HEAD].view(2, KV_HEADS, self.tokens, HEAD)
+        self.k, self.v = k.view(torch.float16), v
 
-    def put(self, at, q, k, v, q_norm, k_norm, rope):
-        """q, k, v: [n, heads * HEAD] bf16 of the tokens from `at` on; rope [n, 96] = sin, cos."""
-        n = len(q)
-        self.run_kernel("queries", q.contiguous(), q_norm, rope, self.q, self.q_scale, n, self.tokens, at)
+    def put(self, at, k, v, k_norm, rope):
+        """k, v: [n, KV_HEADS * HEAD] bf16 of the tokens from `at` on; rope [n, 96] = sin, cos."""
+        n = len(k)
         k = k.reshape(n, KV_HEADS, HEAD).float()
         k = k * torch.rsqrt(k.square().mean(-1, keepdim=True) + 1e-6) * k_norm
         sin, cos = rope[:, None].chunk(2, -1)
@@ -161,10 +158,10 @@ class Attention:
             v8[h].copy_(swap(v.round_().char().transpose(1, 2)).flatten())
         self.k_scale = torch.stack(scales)
 
-    def run(self, at, sinks, gate):
-        """[n, HEADS * HEAD] bf16 for the n tokens from `at` on, times gate [n, HEADS]. sinks [HEADS]: the logit each head can
+    def run(self, q, q_norm, rope, sinks, gate):
+        """[n, HEADS * HEAD] bf16 for q [n, HEADS * HEAD] bf16, times gate [n, HEADS]. sinks [HEADS]: the logit each head can
         attend to instead."""
-        out = torch.empty(len(gate), HEADS * HEAD, dtype=torch.bfloat16, device="cuda")
-        self.run_kernel("attend", self.q, self.q_scale, self.k, self.k_scale, self.mean, self.v, self.v_scale, sinks, gate, out,
-                        self.tokens, at, len(gate))
+        q8, q_scale, out = q.new_empty(HEADS, len(q), HEAD, dtype=torch.int8), gate.new_empty(HEADS, len(q)), torch.empty_like(q)
+        self.run_kernel("queries", q, q_norm, rope, q8, q_scale, len(q))
+        self.run_kernel("attend", q8, q_scale, self.k, self.k_scale, self.mean, self.v, self.v_scale, sinks, gate, out, self.tokens, len(q))
         return out
