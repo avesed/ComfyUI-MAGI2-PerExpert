@@ -189,6 +189,8 @@ class Layer:
             attention.put(a, k, v, w("attention.k_norm", m), rope[a:b])
         del k, v
         attention.ready()
+        if share:
+            attention.ready_sparse()
         sinks = self.small["attention.sinks"].to(DEVICE, non_blocking=True)
         for j, a, b, m, w in self.pieces("attention", streams, fetch):
             y = run.norm(x[a:b], w("attention.pre_norm", m))

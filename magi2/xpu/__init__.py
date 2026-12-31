@@ -93,6 +93,16 @@ class Attention:
         self.mean = self.k.mean(1, keepdim=True, dtype=torch.float32)
         self.k -= self.mean
 
+    def ready_sparse(self):
+        """After ready() for run_sparse(): INT8 keys."""
+        tokens = self.k.shape[1]
+        self.k8, scales = torch.empty(self.k.shape, dtype=torch.int8, device="xpu"), []
+        for k, k8 in zip(self.k, self.k8):
+            k = torch.nn.functional.pad(k, (0, 0, 0, -tokens % BLOCK)).view(-1, BLOCK, HEAD)
+            scales.append(k.abs().amax((1, 2)).float().clamp_(min=1e-8) / 127)
+            k8.copy_((k / scales[-1][:, None, None]).round_().view(-1, HEAD)[:tokens])
+        self.k_scale = torch.stack(scales)
+
     def run_sparse(self, q, q_norm, rope, sinks, gate, video, share):
         """As run(). Of the first `video` keys, blocks with less than this share of the attention of 128 queries count through one
         virtual key each."""
@@ -106,8 +116,8 @@ class Attention:
         top = total.amax(-1)
         bias -= top[..., None]
         out, self.count = q.new_empty(rows, HEADS, HEAD), torch.empty(HEADS, teams, dtype=torch.int32, device="xpu")
-        self.run_kernel("attend", q, self.k, self.v, near_k, near_v, bias, top, self.mean, sinks, gate, out, self.count, HEADS, rows, tokens,
-                        video // BLOCK, round(share * 1e6))
+        self.run_kernel("attend", q, self.k8, self.k_scale, self.v, near_k, near_v, bias, top, self.mean, sinks, gate, out, self.count,
+                        HEADS, rows, tokens, video // BLOCK, round(share * 1e6))
         return out.flatten(1)
 
     def run(self, q, q_norm, rope, sinks, gate):

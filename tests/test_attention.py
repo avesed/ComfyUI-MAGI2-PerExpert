@@ -36,6 +36,7 @@ def test_attention(tokens=1000):
     right = reference(q, k, v, rope, sinks, gate)
     ways = {"attention": attention.run}
     if hasattr(attention, "run_sparse"):  # with every block computed
+        attention.ready_sparse()
         ways["sparse attention"] = lambda *args: attention.run_sparse(*args, tokens, 0)
     for name, run in ways.items():
         out = torch.cat([run(q[at:at + 300].flatten(1).to(BF), ones, rope[at:at + 300], sinks, gate[at:at + 300]) for at in range(0, tokens, 300)])
