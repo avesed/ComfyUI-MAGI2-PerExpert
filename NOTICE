@@ -1,0 +1,11 @@
+ComfyUI-MAGI2-PerExpert
+Copyright 2026 Avesed
+Licensed under the Apache License, Version 2.0.
+
+The weight codes are FITQ 2.0 by Morrowmake (https://github.com/Morrowmake/fitq): format CC BY 4.0, reference code
+Apache-2.0, Copyright 2026 Morrowmake. The kernels decode them on their own.
+
+magi2/audio.py follows EAR_VAE by Eps-Acoustic-Revolution-Lab
+(https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE), Apache-2.0.
+
+No model weights are included. MAGI-2's weights are under the MAGI Model Community License.

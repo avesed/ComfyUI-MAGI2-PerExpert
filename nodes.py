@@ -5,7 +5,6 @@ import comfy.latent_formats
 import comfy.model_management as mm
 import comfy.utils
 import folder_paths
-import psutil
 import torch
 from comfy_api.latest import ComfyExtension, io
 
@@ -98,7 +97,7 @@ class Sampler(io.ComfyNode):
 
         try:
             video, audio = magi2.sample(prompt[0][0][0], (frames, height // 16, width // 16), audio, fps, steps, seed,
-                                        ram or psutil.virtual_memory().available - KEEP_FREE, first_frame, progress)
+                                        ram or mm.get_free_memory(torch.device("cpu")) - KEEP_FREE, first_frame, progress)
         finally:
             mm.soft_empty_cache()
         return io.NodeOutput({"samples": space.process_out(video[None])}, {"samples": audio.T[None]}, fps)

@@ -15,7 +15,6 @@ STEP = np.array([0.10477741062641144, 0.16106264293193817, 0.06262242794036865, 
                  0.14546477794647217, 0.060099419206380844, 0.06173849478363991])  # weight of one INT8 step
 MATRIX = np.dtype([("words", "u8"), ("scale", "u8"), ("code", "i4"), ("step", "f4")])  # as in the kernels
 PAD = 32       # rows the kernels may read past the end
-PART = 16384   # tokens whose rows are on the card at once
 
 
 def new(*shape, dtype=torch.int32):
@@ -86,7 +85,8 @@ class Bank:
     def __call__(self, x, router, bias):
         """x [tokens, HEADS * D] bf16 is overwritten with the result. After start()."""
         run, tokens = kernels(), len(x)
-        part = -(-tokens // -(-tokens // PART))
+        most = 16384 if card.mem_get_info()[1] > 10e9 else 8192  # tokens whose rows are on the card at once
+        part = -(-tokens // -(-tokens // most))
         rows = part * TOPK
         x = x.view(tokens, HEADS, D)
         router, bias = router.view(HEADS, EXPERTS, D).transpose(1, 2).contiguous(), bias.view(HEADS, EXPERTS)

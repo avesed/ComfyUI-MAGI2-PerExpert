@@ -135,7 +135,7 @@ class Magi2:
                 layer.bank.start(shelf.get(i)[1])
             layer.attend(s, sizes, rope)
             free = now()
-            layer.feed(s, sizes)
+            layer.feed(s, sizes, lambda part: fetch(i, part, None))
             shelf.used(i, self.copies.record_event())
             before.synchronize()  # the card is at most a layer behind
             before = end

@@ -1,4 +1,8 @@
 """One layer: attention, then experts (layers 2-37) or a dense MLP. Tokens stay sorted by modality: video, audio, text."""
+import math
+from collections import defaultdict
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -10,7 +14,8 @@ from .files import offsets
 STREAMS, C, Q_HEADS, KV_HEADS, HEAD = 4, 6144, 64, 8, 128
 PIECE = 8192  # tokens a linear layer takes at once
 BF = torch.bfloat16
-HALVES = {"attention": ("attention.", "mhc_attn."), "mlp": ("mlp.", "mhc_mlp.")}  # which weights come together
+HALVES = {"attention": ("attention.", "mhc_attn."), "mlp": ("mlp.", "mhc_mlp.")}  # which weights come together; a dense
+# layer's MLP comes as mlp0, mlp1, mlp2, a modality (0.6 GB) at a time
 
 
 def pieces(sizes):
@@ -32,12 +37,16 @@ class Layer:
     def __init__(self, files, lora):
         """files: trunk, and experts of a routed layer. lora: name -> (A, B) of this layer's weights."""
         self.bank, self.lora, start = Bank(files[1]) if len(files) > 1 else None, lora, offsets(files[0])
-        self.at, self.w, self.ready = {half: {} for half in HALVES}, {}, {}
+        self.at, self.w, self.ready = defaultdict(dict), {}, {}
         with safe_open(files[0], "pt") as fh:
             for k in fh.keys():
                 s, name = fh.get_slice(k), k.split(".", 3)[3]
                 half = next(h for h, starts in HALVES.items() if name.startswith(starts))
-                self.at[half][name] = start[k], s.get_shape(), {"F32": torch.float32, "BF16": BF}[s.get_dtype()]
+                (rows, *rest), dtype = s.get_shape(), {"F32": torch.float32, "BF16": BF}[s.get_dtype()]
+                split = 1 if self.bank or not name.startswith("mlp.") else 3
+                for m in range(split):
+                    at = start[k] + m * rows // split * math.prod(rest) * dtype.itemsize
+                    self.at[half if split == 1 else f"mlp{m}"][name] = at, (rows // split, *rest), dtype
 
     def slot(self, half):
         """Card tensors for half the trunk of this layer or one of its kind."""
@@ -52,13 +61,14 @@ class Layer:
             for k, (at, _, dtype) in self.at[half].items():
                 w[k].copy_(data[at:at + w[k].nbytes].view(dtype).view(w[k].shape), non_blocking=True)
             for k in self.lora.keys() & w.keys():
-                merge(w[k], *(t.to(DEVICE, torch.float32) for t in self.lora[k]))
+                a, b = (t.to(DEVICE, torch.float32) for t in self.lora[k])
+                merge(w[k], a, b.chunk(3)[int(half[3])] if half[3:].isdigit() else b)
         self.ready[half] = copies.record_event()
 
     def weights(self, half):
         """name, modality -> weight. A weight with a row block per modality has three, any other one is for all."""
         card.current_stream().wait_event(self.ready[half])
-        w, own = self.w.pop(half), ("mlp.pre_norm", "mlp.modality") if self.bank else ("attention.", "mlp.")
+        w, own = self.w.pop(half), ("mlp.pre_norm", "mlp.modality") if self.bank else ("attention.",)
 
         def get(name, m=None):
             t = w[f"{name}.weight" if f"{name}.weight" in w else name]
@@ -84,20 +94,29 @@ class Layer:
                 q, k, v = F.linear(y, w("attention.linear_qkv", m)).split([Q_HEADS * HEAD, KV_HEADS * HEAD, KV_HEADS * HEAD], 1)
                 attention.put(a, q, k, v, w("attention.q_norm", m), w("attention.k_norm", m), rope[a:b])
             del y, q, k, v
+            memory = x.untyped_storage()
+            size = memory.nbytes()
+            memory.resize_(0)  # room for the output
             out = attention.run(w("attention.sinks"), gate)
+            del attention
+            memory.resize_(size)
             for a, b, m in pieces(sizes):
                 x[a:b] = F.linear(out[a:b], w("attention.linear_proj", m))
             return x
         self.branch(s, sizes, self.weights("attention"), "mhc_attn", fn)
 
-    def feed(self, s, sizes):
-        self.branch(s, sizes, self.weights("mlp"), "mhc_mlp", self.routed if self.bank else self.dense)
+    def feed(self, s, sizes, fetch):
+        """fetch(part) brings a part of a dense layer's MLP."""
+        self.branch(s, sizes, self.weights("mlp"), "mhc_mlp", self.routed if self.bank else partial(self.dense, fetch))
 
-    @staticmethod
-    def dense(x, sizes, w):
+    def dense(self, fetch, x, sizes, _):
         run = kernels()
-        for a, b, m in pieces(sizes):
-            x[a:b] = F.linear(run.swiglu7(F.linear(run.norm(x[a:b], w("mlp.pre_norm", m)), w("mlp.gate_up_proj", m))), w("mlp.down_proj", m))
+        for m, part in enumerate(x.split(sizes)):
+            fetch(f"mlp{m}")
+            w = self.weights(f"mlp{m}")
+            for y in part.split(PIECE // 4):
+                y.copy_(F.linear(run.swiglu7(F.linear(run.norm(y, w("mlp.pre_norm")), w("mlp.gate_up_proj"))), w("mlp.down_proj")))
+            del w
         return x
 
     def routed(self, x, sizes, w):
