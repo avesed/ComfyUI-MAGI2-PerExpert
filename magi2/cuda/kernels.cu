@@ -8,6 +8,7 @@ typedef long long i64;
 constexpr int D = 512, FF = 2048, HEADS = 16, EXPERTS = 256, TOPK = 8;
 constexpr int STREAMS = 4, C = 6144;                // the residual streams of a token
 constexpr int Q_HEADS = 64, KV_HEADS = 8, HEAD = 128;  // attention
+constexpr int GROUP = 512;                           // queries that share virtual keys
 constexpr int ROUND = 256;                           // rows that a block of gemm2 takes at once
 constexpr u32 ALL = 0xFFFFFFFF;
 
@@ -58,6 +59,16 @@ __device__ __forceinline__ int place_of(int i) { return i / 16 * 16 + i % 4 * 4 
 #define MMA(A_TYPE, c, a0, a1, a2, a3, b0, b1)                                                                          \
   asm("mma.sync.aligned.m16n8k32.row.col.s32." A_TYPE ".s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" \
       : "+r"((c)[0]), "+r"((c)[1]), "+r"((c)[2]), "+r"((c)[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+
+// c += a @ b in fp16: 16 x 16 and 16 x 8, pairs along the 16; a thread has parts of rows g and g + 8 of a and of column g of b
+#define HMMA(c, a, b0, b1) \
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"    \
+      : "+f"((c)[0]), "+f"((c)[1]), "+f"((c)[2]), "+f"((c)[3]) : "r"((a)[0]), "r"((a)[1]), "r"((a)[2]), "r"((a)[3]), "r"(b0), "r"(b1))
+__device__ __forceinline__ u32 half(float v) {
+  u16 h;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+  return h;
+}
 
 // ---- FITQ 2.0 ----
 
@@ -261,6 +272,129 @@ __device__ __forceinline__ void gemm(const Matrix* bank, const Share* plan, cons
     if (K > COLS) return;
   }
 }
+
+// ---- Attention ----
+// Queries, keys and values are INT8; the keys had their mean taken off and come in tiles of T. The probabilities are rounded to 8 bits
+// per query and tile, against the tile's largest one. Sparse (arXiv 2612.08952): for every GROUP queries of a head each tile also exists
+// as one virtual key and value, and only tiles with more than a given share of a query's attention are computed key by key.
+
+constexpr int T = 64, KEYS = T * HEAD / 16;  // uint4s in a tile of INT8 keys or values
+constexpr int WARPS = 8, TEAM = WARPS * 16;  // queries of a block
+constexpr int ZERO = 0x4B400000;             // an integer added to these bits is the float ZERO_F + integer
+constexpr float ZERO_F = 12582912.0f;
+
+template <class V>
+__device__ __forceinline__ V row_max(V v) {  // over the 4 threads with a row
+  v = max(v, __shfl_xor_sync(ALL, v, 1));
+  return max(v, __shfl_xor_sync(ALL, v, 2));
+}
+__device__ __forceinline__ float row_sum(float v) {
+  v += __shfl_xor_sync(ALL, v, 1);
+  return v + __shfl_xor_sync(ALL, v, 2);
+}
+
+// A block's TEAM queries of a head while they attend to one tile after the other. A warp has 16 rows, a thread parts of rows g and g + 8.
+struct Team {
+  static constexpr int THREADS = WARPS * 32, PART = 2 * KEYS / THREADS;  // a thread's share of a tile
+  const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+  uint4 *shared, *p8;  // two tiles of keys and values, then every warp's [16 rows, T keys] of probabilities
+  int h, kv, first, row[2];
+  uint4 q[2][2];           // in the order of the tensor cores
+  float unit[2], shift[2];  // log2 of weight: of an INT8 step of q, and what taking the mean off the keys took off
+  float sum[2], o[HEAD / 8][4];
+  int s[T / 8][4];  // rows g, g, g + 8, g + 8 with keys 8 j + 2 t, 8 j + 2 t + 1, alike
+  uint4 coming[PART];
+  int turn = 0;  // the tile in shared memory that is computed
+
+  __device__ __forceinline__ Team(uint4* shared, const uint4* q8, const float* q_scale, const float* mean, int rows)
+      : shared(shared), p8(shared + 4 * KEYS + threadIdx.x / 32 * T) {
+    const int teams = (rows + TEAM - 1) / TEAM;
+    h = blockIdx.x / teams, kv = h / (Q_HEADS / KV_HEADS), first = (blockIdx.x % teams * WARPS + threadIdx.x / 32) * 16;
+    uint4* turned = shared + threadIdx.x * 4;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      row[r] = min(first + g + 8 * r, rows - 1);
+      const uint4* mine = q8 + (i64(h) * rows + row[r]) * (HEAD / 16);
+      unit[r] = q_scale[i64(h) * rows + row[r]] * (1.4426950408889634f / 11.313708498984761f);  // log2(e) / sqrt(HEAD)
+      float s = 0;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint4 w = mine[4 * i + t];
+        const u32 part[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+        for (int j = 0; j < 16; ++j) s += float(int(part[j / 4] << 24 - j % 4 * 8) >> 24) * mean[kv * HEAD + i * 64 + j / 4 * 16 + t * 4 + j % 4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) reinterpret_cast<u32*>(turned + 2 * i + j / 2)[j % 2 * 2 + r] = part[j];
+      }
+      shift[r] = row_sum(s) * unit[r];
+      sum[r] = 0;
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) q[i / 2][i % 2] = turned[i];
+#pragma unroll
+    for (int i = 0; i < HEAD / 2; ++i) o[i / 4][i % 4] = 0;
+    __syncthreads();
+  }
+  __device__ __forceinline__ void fetch(const uint4* k, const uint4* v, int tile) {
+#pragma unroll
+    for (int i = 0; i < PART; ++i) coming[i] = (i < PART / 2 ? k : v - KEYS)[i64(tile) * KEYS + i * THREADS + threadIdx.x];
+  }
+  __device__ __forceinline__ void keep() {
+    turn ^= 1;
+#pragma unroll
+    for (int i = 0; i < PART; ++i) shared[turn * 2 * KEYS + i * THREADS + threadIdx.x] = coming[i];
+    __syncthreads();
+  }
+  __device__ __forceinline__ void multiply() {  // s = ZERO + q @ k
+    const uint4* k = shared + turn * 2 * KEYS + threadIdx.x % 32;
+#pragma unroll
+    for (int j = 0; j < T / 8; ++j) {
+      s[j][0] = s[j][1] = s[j][2] = s[j][3] = ZERO;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint4 b = k[(2 * j + i) * 32];
+        MMA("s8", s[j], q[i][0].x, q[i][0].y, q[i][0].z, q[i][0].w, b.x, b.y);
+        MMA("s8", s[j], q[i][1].x, q[i][1].y, q[i][1].z, q[i][1].w, b.z, b.w);
+      }
+    }
+  }
+  template <class F>
+  __device__ __forceinline__ void weigh(F weight) {  // weight(j, i), at most 1, of s[j][i]
+#pragma unroll
+    for (int j = 0; j < T / 8; ++j)
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const u32 x = whole(weight(j, 2 * r) * 255.0f), y = whole(weight(j, 2 * r + 1) * 255.0f);
+        // threads that store together do not meet in a memory bank
+        reinterpret_cast<u16*>(p8 + j / 4 * 32 + (j % 2 * 2 + t / 2) * 8 + g)[(j / 2 % 2 * 2 + r) * 2 + t % 2] = x & 0xFF | (y & 0xFF) << 8;
+      }
+  }
+  // o += weights @ v * peak, sum alike; real: keys of the tile, others only fill it up
+  __device__ __forceinline__ void take(const float* peak, int real) {
+    __syncwarp();
+    const uint4 p[2] = {p8[8 * t + g], p8[32 + 8 * t + g]};
+    __syncwarp();
+    auto times_p = [&](int* y, uint4 b) {
+      MMA("u8", y, p[0].x, p[0].y, p[0].z, p[0].w, b.x, b.y);
+      MMA("u8", y, p[1].x, p[1].y, p[1].z, p[1].w, b.z, b.w);
+    };
+    int n[4] = {};
+    real -= 4 * t;
+    auto ones = [&](int from) { return real >= from + 4 ? 0x01010101u : real <= from ? 0u : 0x01010101u >> (from + 4 - real) * 8; };
+    times_p(n, make_uint4(ones(0), ones(16), ones(32), ones(48)));
+    sum[0] += float(n[0]) * peak[0];
+    sum[1] += float(n[2]) * peak[1];
+    const uint4* v = shared + (turn * 2 + 1) * KEYS + threadIdx.x % 32;
+#pragma unroll
+    for (int j = 0; j < HEAD / 8; ++j) {
+      int y[4] = {};
+      times_p(y, v[j * 32]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) o[j][i] += float(y[i]) * peak[i / 2];
+    }
+  }
+};
 
 extern "C" {
 
@@ -581,133 +715,262 @@ __global__ void queries(const u32* q, const float* w, const float* rope, u32* q8
   if (lane == 0) scale[row] = top / 127.0f;
 }
 
-// Attention with INT8 q, k and v; the keys had their mean taken off. The probabilities are rounded to 8 bits per query and
-// tile of T keys, against the tile's largest one.
-// q8 [Q_HEADS, rows, HEAD], q_scale [Q_HEADS, rows]; k8 [KV_HEADS, tiles * T, HEAD], k_scale [KV_HEADS, tiles];
-// mean [KV_HEADS, HEAD]; v8 [KV_HEADS, tiles, HEAD, T keys], v_scale [KV_HEADS, HEAD]; sinks [Q_HEADS]: logit of the
-// key that each head can look at instead; gate [rows, Q_HEADS] -> out [rows, Q_HEADS, HEAD] bf16
-__global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q_scale, const uint4* k8, const float* k_scale, const float* mean,
-                              const uint4* v8, const float* v_scale, const float* sinks, const float* gate, u32* out, int tokens, int rows) {
-  constexpr int THREADS = 256, T = 64, HEADS_PER = Q_HEADS / KV_HEADS, BUFFER = T * HEAD / 16, WARPS = THREADS / 32;
-  constexpr float LOGIT = 1.4426950408889634f / 11.313708498984761f;  // log2(e) / sqrt(HEAD)
-  constexpr int ZERO = 0x4B400000;  // an integer added to these bits is the float ZERO_F + integer
-  constexpr float ZERO_F = 12582912.0f;
-  extern __shared__ uint4 shared[];  // two tiles of keys and values, then every warp's [16 rows, T keys] of probabilities
-  const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, warp = threadIdx.x / 32;
-  const int blocks = (rows + WARPS * 16 - 1) / (WARPS * 16), tiles = (tokens + T - 1) / T;
-  const int h = blockIdx.x / blocks, kv = h / HEADS_PER, first = (blockIdx.x % blocks * WARPS + warp) * 16;
-  const int row[2] = {min(first + g, rows - 1), min(first + g + 8, rows - 1)};
-  uint4* p8 = shared + 4 * BUFFER + warp * T;
-  k8 += i64(kv) * tiles * BUFFER;
-  v8 += i64(kv) * tiles * BUFFER;
-  constexpr int PART = 2 * BUFFER / THREADS;  // a thread's share of a tile
-  auto fetch = [&](int tile, uint4* part) {
+// The virtual keys and values. queries [KV_HEADS, n, HEAD] fp16: the mean ones; k, v [KV_HEADS, tiles * T, HEAD] fp16, v in steps of its
+// INT8 form -> k8 and v8 [KV_HEADS, n, tiles of virtual keys] as attend() wants them, and for every virtual key its scale and
+// log2 of the weight that its product lacks. A block makes those of 4 tiles for 32 queries.
+__global__ __launch_bounds__(64, 4) void glance(const u32* queries, const uint4* k, const uint4* v, u16* k8, u32* v8, float2* add, int tiles, int n) {
+  constexpr int SIZE = 2 * KEYS;  // uint4s in a tile of fp16
+  extern __shared__ uint4 shared[];
+  const int g = threadIdx.x % 32 / 4, t = threadIdx.x % 4, fours = (tiles + T - 1) / T * (T / 4), sets = (n + 31) / 32;
+  const int four = blockIdx.x % fours, set = blockIdx.x / fours % sets, first = (set * 2 + threadIdx.x / 32) * 16 + g;
+  const i64 kv = blockIdx.x / fours / sets;
+  auto place = [&](int r) { return (kv * n + first + 8 * r) * (fours / (T / 4)) + four / (T / 4); };  // of the tile of virtual keys
+  u32 q[HEAD / 16][4], values[HEAD / 8][4] = {};
 #pragma unroll
-    for (int i = 0; i < PART; ++i) part[i] = (i < PART / 2 ? k8 : v8 - BUFFER)[i64(tile) * BUFFER + i * THREADS + threadIdx.x];
-  };
-  auto keep = [&](int tile, const uint4* part) {
+  for (int c = 0; c < HEAD / 16; ++c)
 #pragma unroll
-    for (int i = 0; i < PART; ++i) shared[tile % 2 * 2 * BUFFER + i * THREADS + threadIdx.x] = part[i];
-    __syncthreads();
-  };
-
-  uint4 q[2][2];  // rows g and g + 8 in the order of the tensor cores
-  uint4* turned = shared + threadIdx.x * 4;
-  float unit[2], shift[2], sum[2] = {}, o[HEAD / 8][4] = {};
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    const uint4* mine = q8 + (i64(h) * rows + row[r]) * (HEAD / 16);
-    unit[r] = q_scale[i64(h) * rows + row[r]] * LOGIT;
-    // what taking the mean off the keys took off the logits; a group of 4 threads adds up a row
-    float s = 0;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const uint4 w = mine[4 * i + t];
-      const u32 part[4] = {w.x, w.y, w.z, w.w};
-#pragma unroll
-      for (int j = 0; j < 16; ++j) s += float(int(part[j / 4] << 24 - j % 4 * 8) >> 24) * mean[kv * HEAD + i * 64 + j / 4 * 16 + t * 4 + j % 4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) reinterpret_cast<u32*>(turned + 2 * i + j / 2)[j % 2 * 2 + r] = part[j];
+    for (int i = 0; i < 4; ++i) q[c][i] = queries[(kv * n + min(first + i % 2 * 8, n - 1)) * (HEAD / 2) + 8 * c + t + i / 2 * 4];
+  for (int i = 0; i < 4; ++i) {
+    const int tile = four * 4 + i;
+    if (tile >= tiles) {
+      if (t == 0)
+        for (int r = 0; r < 2; ++r)
+          if (first + 8 * r < n) add[place(r) * T + tile % T] = make_float2(0.0f, -1e30f);
+      continue;
     }
-    s += __shfl_xor_sync(ALL, s, 1);
-    s += __shfl_xor_sync(ALL, s, 2);
-    shift[r] = s * unit[r];
-  }
-  __syncwarp();
+    __syncthreads();
 #pragma unroll
-  for (int i = 0; i < 4; ++i) q[i / 2][i % 2] = turned[i];
-  __syncthreads();
-
-  uint4 coming[PART];
-  fetch(0, coming);
-  keep(0, coming);
-  for (int tile = 0; tile < tiles; ++tile) {
-    int s[T / 8][4], top[2] = {};
-    const uint4* k = shared + tile % 2 * 2 * BUFFER + lane;
+    for (int j = 0; j < SIZE / 64; ++j) {
+      shared[j * 64 + threadIdx.x] = k[(kv * tiles + tile) * SIZE + j * 64 + threadIdx.x];
+      shared[SIZE + j * 64 + threadIdx.x] = v[(kv * tiles + tile) * SIZE + j * 64 + threadIdx.x];
+    }
+    __syncthreads();
+    float p[T / 8][4] = {}, top[2] = {-1e30f, -1e30f}, sum[2] = {}, lacks[2] = {};
 #pragma unroll
     for (int j = 0; j < T / 8; ++j) {
-      s[j][0] = s[j][1] = s[j][2] = s[j][3] = ZERO;
+      const u32* x = reinterpret_cast<const u32*>(shared) + (8 * j + g) * (HEAD / 2) + t;
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const uint4 b = k[(2 * j + i) * 32];
-        MMA("s8", s[j], q[i][0].x, q[i][0].y, q[i][0].z, q[i][0].w, b.x, b.y);
-        MMA("s8", s[j], q[i][1].x, q[i][1].y, q[i][1].z, q[i][1].w, b.z, b.w);
-      }
-      top[0] = max(top[0], max(s[j][0], s[j][1]));
-      top[1] = max(top[1], max(s[j][2], s[j][3]));
+      for (int c = 0; c < HEAD / 16; ++c) HMMA(p[j], q[c], x[8 * c], x[8 * c + 4]);
+#pragma unroll
+      for (int l = 0; l < 4; ++l) top[l / 2] = fmaxf(top[l / 2], p[j][l] *= 1.4426950408889634f / 11.313708498984761f);
     }
-    float peak[2], a[2], b[2];
+    top[0] = row_max(top[0]);
+    top[1] = row_max(top[1]);
+    u32 w[T / 16][4];
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+#pragma unroll
+      for (int j = 0; j < T / 8; ++j)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const float x = exp2f(p[j][2 * r] - top[r]), y = exp2f(p[j][2 * r + 1] - top[r]);
+          if (pass == 0) {
+            sum[r] += x + y;
+            lacks[r] -= x * p[j][2 * r] + y * p[j][2 * r + 1];
+          } else {
+            w[j / 2][j % 2 * 2 + r] = half(x * sum[r]) | half(y * sum[r]) << 16;
+          }
+        }
+      if (pass == 0)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const float all = row_sum(sum[r]);
+          sum[r] = 1.0f / all;
+          lacks[r] = log2f(all) + top[r] + row_sum(lacks[r]) * sum[r];
+        }
+    }
+    auto mix = [&](const uint4* from, float(*o)[4]) {
+#pragma unroll
+      for (int u = 0; u < HEAD / 8; ++u) {
+        o[u][0] = o[u][1] = o[u][2] = o[u][3] = 0;
+        const u16* x = reinterpret_cast<const u16*>(from) + 8 * u + g;
+#pragma unroll
+        for (int m = 0; m < T / 16; ++m) {
+          auto keys = [&](int key) { return u32(x[key * HEAD]) | u32(x[(key + 1) * HEAD]) << 16; };
+          HMMA(o[u], w[m], keys(16 * m + 2 * t), keys(16 * m + 2 * t + 8));
+        }
+      }
+    };
+    float o[HEAD / 8][4];
+    mix(shared, o);
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-      top[r] = max(top[r], __shfl_xor_sync(ALL, top[r], 1));
-      top[r] = max(top[r], __shfl_xor_sync(ALL, top[r], 2));
-      a[r] = unit[r] * k_scale[kv * tiles + tile];
-      b[r] = -__int_as_float(top[r]) * a[r];
-      peak[r] = exp2f((__int_as_float(top[r]) - ZERO_F) * a[r] + shift[r]);
+      float most = 1e-8f;
+#pragma unroll
+      for (int u = 0; u < HEAD / 8; ++u) most = fmaxf(most, fmaxf(fabsf(o[u][2 * r]), fabsf(o[u][2 * r + 1])));
+      most = row_max(most);
+      if (first + 8 * r >= n) continue;
+      if (t == 0) add[place(r) * T + tile % T] = make_float2(most / 127.0f, lacks[r]);
+#pragma unroll
+      for (int u = 0; u < HEAD / 8; ++u) {
+        const int c = 8 * u + 2 * t, key = tile % T;
+        k8[place(r) * (T * HEAD / 2) + ((key / 8 * 2 + c / 64) * 8 + key % 8) * 32 + c / 4 % 4 * 8 + c / 16 % 4 * 2 + c / 2 % 2] =
+            whole(o[u][2 * r] * (127.0f / most)) & 0xFF | (whole(o[u][2 * r + 1] * (127.0f / most)) & 0xFF) << 8;
+      }
     }
+    mix(shared + SIZE, o);
+#pragma unroll
+    for (int u = 0; u < HEAD / 2; ++u) values[u / 4][u % 4] |= (whole(o[u / 4][u % 4]) & 0xFF) << 8 * i;
+  }
+#pragma unroll
+  for (int u = 0; u < HEAD / 2; ++u)
+    if (first + u % 4 / 2 * 8 < n)
+      v8[place(u % 4 / 2) * (T * HEAD / 4) + (u / 4 * 8 + 2 * t + u % 2) * 16 + four % 4 * 4 + four % 16 / 4] = values[u / 4][u % 4];
+}
+
+// The tiles that count by their virtual keys. q8 [Q_HEADS, rows, HEAD], q_scale [Q_HEADS, rows]; mean [KV_HEADS, HEAD]; k8, v8 and add
+// from glance(); sinks [Q_HEADS]: logit of the key that each head can look at instead. Of the first `fixed` of `tiles` those with less than
+// `share` millionths of each row's attention -> wanted [Q_HEADS, teams, 2 * tiles of virtual keys]: a bit for each of the other tiles;
+// sum [Q_HEADS, rows] of the weights, out [Q_HEADS, rows, HEAD], both for weights up to 255
+__global__ __launch_bounds__(256, 2) void far(const uint4* q8, const float* q_scale, const float* mean, const uint4* k8, const uint4* v8,
+                           const float2* add, const float* sinks, u32* wanted, float* sum, float* out, int tiles, int fixed, int share, int rows) {
+  extern __shared__ uint4 shared[];
+  Team a(shared, q8, q_scale, mean, rows);
+  const int far_tiles = (tiles + T - 1) / T, t = a.t;
+  const i64 set = i64(a.h) * ((rows + GROUP - 1) / GROUP) + a.first / GROUP;
+  u32* bits = reinterpret_cast<u32*>(shared + 4 * KEYS + WARPS * T);
+  k8 += set * far_tiles * KEYS;
+  v8 += set * far_tiles * KEYS;
+  add += set * far_tiles * T;
+  wanted += i64(blockIdx.x) * far_tiles * 2;
+  float limit[2] = {};
+  for (int i = 0; i < 2 * far_tiles; ++i) {  // all to get the limit, and again
+    const int tile = i % far_tiles;
+    if (threadIdx.x < 2) {
+      const int from = (tile * 2 + threadIdx.x) * 32;
+      const u32 always = from >= fixed ? ALL : from + 32 > fixed ? ALL << fixed - from : 0;
+      bits[i % 2 * 2 + threadIdx.x] = from >= tiles ? 0 : from + 32 > tiles ? always & ALL >> from + 32 - tiles : always;
+    }
+    a.fetch(k8, v8, tile);
+    a.keep();
+    a.multiply();
+    float2 key[T / 8][2];
+#pragma unroll
+    for (int j = 0; j < T / 4; ++j) key[j / 2][j % 2] = add[tile * T + j / 2 * 8 + 2 * t + j % 2];
+    auto logit = [&](int j, int i) { return (__int_as_float(a.s[j][i]) - ZERO_F) * (a.unit[i / 2] * key[j][i % 2].x) + key[j][i % 2].y; };
+    float top[2] = {-1e30f, -1e30f}, all[2] = {};
+    u32 hit[2] = {};
 #pragma unroll
     for (int j = 0; j < T / 8; ++j)
 #pragma unroll
-      for (int r = 0; r < 2; ++r) {
-        const u32 x = whole(exp2f(__int_as_float(s[j][2 * r]) * a[r] + b[r]) * 255.0f);
-        const u32 y = whole(exp2f(__int_as_float(s[j][2 * r + 1]) * a[r] + b[r]) * 255.0f);
-        // keys 8 j + 2 t and the next one; threads that store together do not meet in a memory bank
-        reinterpret_cast<u16*>(p8 + j / 4 * 32 + (j % 2 * 2 + t / 2) * 8 + g)[(j / 2 % 2 * 2 + r) * 2 + t % 2] = x & 0xFF | (y & 0xFF) << 8;
+      for (int i = 0; i < 4; ++i) {
+        const float w = exp2f(logit(j, i) + a.shift[i / 2]);
+        all[i / 2] += w;
+        if (w > limit[i / 2]) hit[j / 4] |= 1u << j % 4 * 8 + 2 * t + i % 2;
       }
-    fetch(min(tile + 1, tiles - 1), coming);  // on its way while this tile is computed
-    __syncwarp();
-    const uint4 p[2] = {p8[8 * t + g], p8[32 + 8 * t + g]};
-    __syncwarp();
-    auto times_p = [&](int* y, uint4 b) {
-      MMA("u8", y, p[0].x, p[0].y, p[0].z, p[0].w, b.x, b.y);
-      MMA("u8", y, p[1].x, p[1].y, p[1].z, p[1].w, b.z, b.w);
-    };
-    int n[4] = {};
-    // keys that only fill up the last tile count as 0
-    const int real = tokens - tile * T - 4 * t;
-    auto ones = [&](int from) { return real >= from + 4 ? 0x01010101u : real <= from ? 0u : 0x01010101u >> (from + 4 - real) * 8; };
-    times_p(n, make_uint4(ones(0), ones(16), ones(32), ones(48)));
-    sum[0] += float(n[0]) * peak[0];
-    sum[1] += float(n[2]) * peak[1];
-    const uint4* v = shared + (tile % 2 * 2 + 1) * BUFFER + lane;
+    if (i < far_tiles) {
 #pragma unroll
-    for (int j = 0; j < HEAD / 8; ++j) {
-      int y[4] = {};
-      times_p(y, v[j * 32]);
+      for (int r = 0; r < 2; ++r) a.sum[r] += row_sum(all[r]);
+      if (i == far_tiles - 1)
 #pragma unroll
-      for (int i = 0; i < 4; ++i) o[j][i] += float(y[i]) * peak[i / 2];
+        for (int r = 0; r < 2; ++r) {
+          limit[r] = (a.sum[r] + expf(sinks[a.h])) * share * 1e-6f;
+          a.sum[r] = 0;
+        }
+      continue;
     }
-    keep(tile + 1, coming);
+    u32* now = bits + i % 2 * 2;
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+#pragma unroll
+      for (int d = 1; d < 32; d *= 2) hit[x] |= __shfl_xor_sync(ALL, hit[x], d);
+      if (threadIdx.x % 32 == 0) atomicOr(now + x, hit[x]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+      hit[x] = now[x];
+      if (threadIdx.x == x) wanted[tile * 2 + x] = hit[x];
+    }
+#pragma unroll
+    for (int j = 0; j < T / 2; ++j) top[j % 4 / 2] = fmaxf(top[j % 4 / 2], logit(j / 4, j % 4));
+    top[0] = row_max(top[0]);
+    top[1] = row_max(top[1]);
+    a.weigh([&](int j, int i) { return hit[j / 4] >> j % 4 * 8 + 2 * t + i % 2 & 1 ? 0.0f : exp2f(logit(j, i) - top[i / 2]); });
+    const float peak[2] = {exp2f(top[0] + a.shift[0]), exp2f(top[1] + a.shift[1])};
+    a.take(peak, T);
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    if (first + g + 8 * r >= rows) continue;
-    const float f = gate[i64(row[r]) * Q_HEADS + h] / (sum[r] + 255.0f * expf(sinks[h]));
+    if (a.first + a.g + 8 * r >= rows) continue;
+    const i64 at = i64(a.h) * rows + a.row[r];
+    if (t == 0) sum[at] = a.sum[r];
+#pragma unroll
+    for (int j = 0; j < HEAD / 8; ++j)
+      reinterpret_cast<float2*>(out)[at * (HEAD / 2) + 4 * j + t] = make_float2(a.o[j][2 * r], a.o[j][2 * r + 1]);
+  }
+}
+
+// The tiles that are computed key by key: all, or those wanted, and then what far() made is added. q8, q_scale, mean, sinks: see far();
+// k8 [KV_HEADS, tiles * T, HEAD], k_scale [KV_HEADS, tiles]; v8 [KV_HEADS, tiles, HEAD, T keys], v_scale [KV_HEADS, HEAD];
+// gate [rows, Q_HEADS] -> out [rows, Q_HEADS, HEAD] bf16
+__global__ __launch_bounds__(256, 2) void attend(const uint4* q8, const float* q_scale, const float* mean, const uint4* k8, const float* k_scale,
+                              const uint4* v8, const float* v_scale, const float* sinks, const float* gate, const u32* wanted,
+                              const float* far_sum, const float* far_out, u32* out, int tokens, int rows) {
+  extern __shared__ uint4 shared[];
+  Team a(shared, q8, q_scale, mean, rows);
+  const int tiles = (tokens + T - 1) / T, t = a.t;
+  k8 += i64(a.kv) * tiles * KEYS;
+  v8 += i64(a.kv) * tiles * KEYS;
+  k_scale += a.kv * tiles;
+  if (wanted) {
+    wanted += i64(blockIdx.x) * ((tiles + T - 1) / T) * 2;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const i64 at = i64(a.h) * rows + a.row[r];
+      a.sum[r] = far_sum[at];
+#pragma unroll
+      for (int j = 0; j < HEAD / 8; ++j) {
+        const float2 o = reinterpret_cast<const float2*>(far_out)[at * (HEAD / 2) + 4 * j + t];
+        a.o[j][2 * r] = o.x;
+        a.o[j][2 * r + 1] = o.y;
+      }
+    }
+  }
+  int word = -1;
+  u32 bits = 0;
+  auto next = [&](int tile) {  // the tile to compute after this one
+    if (!wanted) return tile + 1;
+    while (!bits) {
+      if (++word * 32 >= tiles) return tiles;
+      bits = wanted[word];
+    }
+    tile = word * 32 + __ffs(bits) - 1;
+    bits &= bits - 1;
+    return tile;
+  };
+  int tile = next(-1);
+  a.fetch(k8, v8, min(tile, tiles - 1));
+  a.keep();
+  while (tile < tiles) {
+    a.multiply();
+    float peak[2], x[2], y[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      int top = 0;
+#pragma unroll
+      for (int j = 0; j < T / 8; ++j) top = max(top, max(a.s[j][2 * r], a.s[j][2 * r + 1]));
+      top = row_max(top);
+      x[r] = a.unit[r] * k_scale[tile];
+      y[r] = -__int_as_float(top) * x[r];
+      peak[r] = exp2f((__int_as_float(top) - ZERO_F) * x[r] + a.shift[r]);
+    }
+    a.weigh([&](int j, int i) { return exp2f(__int_as_float(a.s[j][i]) * x[i / 2] + y[i / 2]); });
+    const int ahead = next(tile);
+    a.fetch(k8, v8, min(ahead, tiles - 1));  // on its way while this tile is computed
+    a.take(peak, tokens - tile * T);
+    a.keep();
+    tile = ahead;
+  }
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    if (a.first + a.g + 8 * r >= rows) continue;
+    const float f = gate[i64(a.row[r]) * Q_HEADS + a.h] / (a.sum[r] + 255.0f * expf(sinks[a.h]));
 #pragma unroll
     for (int j = 0; j < HEAD / 8; ++j) {
       const int c = 8 * j + 2 * t;
-      out[(i64(row[r]) * Q_HEADS + h) * (HEAD / 2) + c / 2] =
-          pair(o[j][2 * r] * f * v_scale[kv * HEAD + c], o[j][2 * r + 1] * f * v_scale[kv * HEAD + c + 1]);
+      out[(i64(a.row[r]) * Q_HEADS + a.h) * (HEAD / 2) + c / 2] =
+          pair(a.o[j][2 * r] * f * v_scale[a.kv * HEAD + c], a.o[j][2 * r + 1] * f * v_scale[a.kv * HEAD + c + 1]);
     }
   }
 }

@@ -41,8 +41,7 @@ def test_attention(tokens=1000):
         assert error < 0.03
 
     check("attention", attention.run)
-    if DEVICE == "xpu":
-        check("sparse attention with every block computed", attention.run, tokens, 1e-6)
+    check("sparse attention with every block computed", attention.run, tokens, 1e-6)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,8 @@ import sys
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
-HEADS, HEAD, KV_HEADS, TILE = 64, 128, 8, 64  # attention; TILE: keys at once, as in kernels.cu
+HEADS, HEAD, KV_HEADS, TILE, TEAM, GROUP = 64, 128, 8, 64, 128, 512  # attention; TILE: keys, TEAM and GROUP: queries, as in kernels.cu
 MAX_SHARED = 8  # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
 ROUND = 256     # as in kernels.cu
 # name: (blocks from the arguments, threads per block, bytes of shared memory)
@@ -26,7 +25,9 @@ GRID = {
     "rms_norm": (lambda *a: a[-1] // 8 + 1, 256, 0),
     "swiglu": (lambda x, out, n, width: n * width // 512 + 1, 256, 0),
     "queries": (lambda q, *a: len(q) * 8, 256, 0),
-    "attend": (lambda *a: 64 * -(-a[-1] // 128), 256, 2 * 2 * TILE * HEAD + 128 * TILE),
+    "glance": (lambda *a: KV_HEADS * -(-a[-1] // 32) * -(-a[-2] // TILE) * TILE // 4, 64, 2 * 2 * TILE * HEAD),
+    "far": (lambda *a: HEADS * -(-a[-1] // TEAM), 256, 2 * 2 * TILE * HEAD + TEAM * TILE + 16),
+    "attend": (lambda *a: HEADS * -(-a[-1] // TEAM), 256, 2 * 2 * TILE * HEAD + TEAM * TILE),
 }
 
 
@@ -93,10 +94,10 @@ class Kernels:
         self.driver.cuMemFreeHost(ctypes.c_void_p(at))
 
     def __call__(self, name, *args):
-        """Tensors go as addresses, integers as C ints, on torch's current stream."""
+        """Tensors and None go as addresses, integers as C ints, on torch's current stream."""
         blocks, threads, shared = GRID[name]
         blocks = blocks(*args)
-        values = [ctypes.c_void_p(a.data_ptr()) if torch.is_tensor(a) else ctypes.c_int(a) for a in args]
+        values = [ctypes.c_int(a) if isinstance(a, int) else ctypes.c_void_p(a if a is None else a.data_ptr()) for a in args]
         pointers = (ctypes.c_void_p * len(values))(*map(ctypes.addressof, values))
         self.check(self.driver.cuLaunchKernel(self.functions[name], blocks, 1, 1, threads, 1, 1, shared,
                                               ctypes.c_void_p(torch.cuda.current_stream().cuda_stream), pointers, None))
@@ -138,8 +139,11 @@ class Attention:
     def __init__(self, run, room):
         """room: [tokens, HEADS * HEAD] bf16 to keep k and v in."""
         self.run_kernel, self.tokens = run, len(room)
-        k, v = room.flatten()[:2 * KV_HEADS * self.tokens * HEAD].view(2, KV_HEADS, self.tokens, HEAD)
-        self.k, self.v = k.view(torch.float16), v
+        tiles = -(-self.tokens // TILE)
+        self.k, self.v, int8 = room.flatten()[:3 * KV_HEADS * tiles * TILE * HEAD].view(3, KV_HEADS, tiles * TILE, HEAD)
+        self.k = self.k.view(torch.float16)
+        self.k8, self.v8 = int8.view(torch.int8).view(2, KV_HEADS, -1)
+        self.k[:, self.tokens:] = self.v[:, self.tokens:] = 0
 
     def put(self, at, k, v, k_norm, rope):
         """k, v: [n, KV_HEADS * HEAD] bf16 of the tokens from `at` on; rope [n, 96] = sin, cos."""
@@ -152,23 +156,37 @@ class Attention:
         self.v[:, at:at + n] = v.reshape(n, KV_HEADS, HEAD).transpose(0, 1)
 
     def ready(self):
-        """After the last put(). The INT8 keys and values go where the bf16 ones were."""
-        tiles = lambda t: F.pad(t, (0, 0, 0, -self.tokens % TILE)).view(-1, TILE, HEAD)
-        self.mean = self.k.mean(1, keepdim=True, dtype=torch.float32)
-        self.v_scale = self.v.abs().amax(1).float().clamp_(min=1e-8) / 127
-        k8, v8 = (t.view(torch.int8).flatten().split(-(-self.tokens // TILE) * TILE * HEAD) for t in (self.k, self.v))
-        scales = []
+        """After the last put(): k less its mean, v in steps of its INT8 form, and both in INT8."""
+        self.mean = self.k[:, :self.tokens].mean(1, keepdim=True, dtype=torch.float32)
+        self.k[:, :self.tokens] -= self.mean
+        self.v_scale = self.v.abs().amax(1, keepdim=True).float().clamp_(min=1e-8) / 127
+        self.k_scale = self.k.unflatten(1, (-1, TILE)).abs().amax((2, 3)).float().clamp_(min=1e-8) / 127
+        self.steps = self.v.view(torch.float16)
         for h in range(KV_HEADS):
-            k, v = tiles(self.k[h] - self.mean[h]), tiles(self.v[h] / self.v_scale[h])
-            scales.append(k.abs().amax((1, 2)).clamp_(min=1e-8) / 127)
-            k8[h].copy_(swap(k.div_(scales[h][:, None, None]).round_().char()).flatten())
-            v8[h].copy_(swap(v.round_().char().transpose(1, 2)).flatten())
-        self.k_scale = torch.stack(scales)
+            k, v = self.k[h].view(-1, TILE, HEAD) / self.k_scale[h, :, None, None], self.v[h] / self.v_scale[h]
+            self.steps[h] = v
+            self.k8[h] = swap(k.round_().char()).flatten()
+            self.v8[h] = swap(v.round_().char().view_as(k).transpose(1, 2)).flatten()
 
-    def run(self, q, q_norm, rope, sinks, gate):
+    def run(self, q, q_norm, rope, sinks, gate, video=0, share=0):
         """[n, HEADS * HEAD] bf16 for q [n, HEADS * HEAD] bf16, times gate [n, HEADS]. sinks [HEADS]: the logit each head can
-        attend to instead."""
-        q8, q_scale, out = q.new_empty(HEADS, len(q), HEAD, dtype=torch.int8), gate.new_empty(HEADS, len(q)), torch.empty_like(q)
-        self.run_kernel("queries", q, q_norm, rope, q8, q_scale, len(q))
-        self.run_kernel("attend", q8, q_scale, self.k, self.k_scale, self.mean, self.v, self.v_scale, sinks, gate, out, self.tokens, len(q))
+        attend to instead. Of the first `video` keys, tiles with less than this share of the attention of each of TEAM queries count
+        through one virtual key each; share 0: none."""
+        rows, tiles = len(q), self.k_scale.shape[1]
+        q8, q_scale, out = q.new_empty(HEADS, rows, HEAD, dtype=torch.int8), gate.new_empty(HEADS, rows), torch.empty_like(q)
+        self.run_kernel("queries", q, q_norm, rope, q8, q_scale, rows)
+        self.wanted = far = far_sum = None
+        if share:
+            middle = torch.stack([(x * s[..., None]).mean(1) for x, s in zip(q8.split(GROUP, 1), q_scale.split(GROUP, 1))], 1)
+            middle = middle.view(KV_HEADS, -1, 2, 4, 4, 4).transpose(3, 4).half().contiguous()  # in the channels' own order again
+            n, far_tiles = middle.shape[1], -(-tiles // TILE)
+            k8, v8 = q8.new_empty(2, KV_HEADS, n, far_tiles, TILE * HEAD)
+            add = gate.new_empty(KV_HEADS, n, far_tiles, TILE, 2)
+            self.run_kernel("glance", middle, self.k, self.steps, k8, v8, add, tiles, n)
+            self.wanted = torch.empty(HEADS, -(-rows // TEAM), 2 * far_tiles, dtype=torch.int32, device="cuda")
+            far, far_sum = gate.new_empty(HEADS, rows, HEAD), gate.new_empty(HEADS, rows)
+            self.run_kernel("far", q8, q_scale, self.mean, k8, v8, add, sinks, self.wanted, far_sum, far, tiles, video // TILE,
+                            round(share * 1e6), rows)
+        self.run_kernel("attend", q8, q_scale, self.mean, self.k8, self.k_scale, self.v8, self.v_scale, sinks, gate, self.wanted, far_sum, far,
+                        out, self.tokens, rows)
         return out
