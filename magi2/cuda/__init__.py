@@ -50,6 +50,9 @@ def compiled(source, arch):
 
 
 class Kernels:
+    TOGETHER = 1  # pieces that attention takes at once
+    stream = torch.cuda.Stream  # for copies
+
     def __init__(self):
         device = torch.cuda.get_device_properties(torch.cuda.current_device())
         if device.major < 8:
@@ -72,6 +75,11 @@ class Kernels:
             text = ctypes.c_char_p()
             self.driver.cuGetErrorString(error, ctypes.byref(text))
             raise RuntimeError(f"CUDA: {text.value.decode()}")
+
+    @staticmethod
+    def bring(x):
+        """x, from page-locked RAM, on the card."""
+        return x.to("cuda", non_blocking=True)
 
     def lock(self, size):
         """The address of page-locked RAM."""

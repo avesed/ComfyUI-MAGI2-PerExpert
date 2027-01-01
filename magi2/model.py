@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file
 
-from .card import DEVICE, card
+from .card import DEVICE, card, kernels
 from .experts import new
 from .files import Shelf
 from .layer import Layer, Streams
@@ -86,7 +86,7 @@ class Magi2:
     def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, solver="unipc", cache=False, sparse=None, progress=lambda done, total: None):
         """text [words, 5120], grid: latent frames, height, width; first_frame [48, 1, height, width]; ram: bytes for the
         layers. solver: see solver.py; cache: with its jumps. sparse: for every step the share of a video token's attention below
-        which it is approximated, 0 for none.
+        which the routed layers approximate it, 0 for none; the last layer would lose contrast.
         progress(done, total) counts layers and may raise. Returns video [48, *grid] (mean 0, variance 1) and audio
         [audio, 64] (as its decoder wants it)."""
         sizes = [math.prod(grid), audio, len(text)]
@@ -108,7 +108,7 @@ class Magi2:
     def denoise(self, shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, sparse, on_card, progress):
         routed = [v for v in self.layers if v.bank]
         self.slots = {half: routed[0].slot(half) for half in ("attention", "mlp")}
-        self.copies, heads = card.Stream(), [new(max(v.bank.size for v in routed), dtype=torch.uint8) for _ in range(2)]
+        self.copies, heads = kernels().stream(), [new(max(v.bank.size for v in routed), dtype=torch.uint8) for _ in range(2)]
         for v in routed:
             v.bank.bind(heads, self.copies)
         with safe_open(self.adapters, "pt", DEVICE) as fh:
@@ -175,7 +175,7 @@ class Magi2:
             fetch(i, "mlp", end)
             if layer.bank:
                 layer.bank.start(shelf.get(i)[1])
-            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp")), share if i else 0)
+            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp")), share if layer.bank else 0)
             free = now()
             if following is None:
                 done = partial(streams.turn, take=take)

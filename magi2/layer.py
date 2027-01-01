@@ -1,6 +1,7 @@
 """One layer: attention, then experts (layers 2-37) or a dense MLP. Tokens stay sorted by modality: video, audio, text."""
 import math
 from collections import defaultdict
+from itertools import groupby
 
 import torch
 import torch.nn.functional as F
@@ -45,7 +46,7 @@ class Streams:
         if not on_card:
             self.slots, self.changes = ([new(PIECE, STREAMS * C, dtype=BF) for _ in range(3)] if on else None for on in (True, jumps))
             self.free = [card.current_stream().record_event()] * 3
-            self.inward, self.outward = card.Stream(), card.Stream()
+            self.inward, self.outward = kernels().stream(), kernels().stream()
 
     @staticmethod
     def bytes(sizes):
@@ -116,6 +117,10 @@ class Layer:
                 s, name = fh.get_slice(k), k.split(".", 3)[3]
                 if name.startswith("mhc") or name == "attention.sinks":
                     t = fh.get_tensor(k)
+                    if name.endswith("proj.weight"):  # for mix_in: [1 or modalities, STREAMS * C, 24]
+                        t = t.view(-1, 24, STREAMS * C).transpose(1, 2)
+                    if name.startswith("mhc"):
+                        t = F.pad(t, (0, 8))
                     self.small[name] = locked(t.nbytes).view(t.dtype).view(t.shape).copy_(t)
                     continue
                 (rows, *rest), dtype, split = s.get_shape(), {"F32": torch.float32, "BF16": BF}[s.get_dtype()], 1 if self.bank else 3
@@ -162,61 +167,63 @@ class Layer:
             return t.chunk(3)[m] if self.bank and name.startswith(("mlp.pre_norm", "mlp.modality")) else t
         return get
 
-    def pieces(self, half, streams, fetch):
-        """(number, first token, end, modality, weights) of every piece. fetch(part) brings a part of a dense layer's weights."""
+    def pieces(self, half, streams, fetch, together=1):
+        """(numbers, first token, end, modality, weights) of every piece, or of some together. fetch(part) brings a part of a dense
+        layer's weights."""
         part, w = None, self.weights(half) if self.bank else None
-        for j, (a, b, m) in enumerate(streams.pieces):
+        for (m, _), group in groupby(enumerate(streams.pieces), lambda piece: (piece[1][2], piece[0] // together)):
+            numbers, group = zip(*group)
             if not self.bank and part != f"{half}{m}":
                 self.w.pop(part, None)
                 part = f"{half}{m}"
                 fetch(part)
                 w = self.weights(part)
-            yield j, a, b, m, w
+            yield numbers, group[0][0], group[-1][1], m, w
         self.w.pop(part, None)
 
     def mix(self, half):
         """The weights with which the input of half this layer comes out of the streams: of each modality or of all, and the bias."""
         name = {"attention": "mhc_attn", "mlp": "mhc_mlp"}[half]
-        proj, bias = (self.small[f"{name}.{k}"].to(DEVICE, non_blocking=True) for k in ("proj.weight", "bias"))
-        return F.pad(proj.view(-1, 24, STREAMS * C).transpose(1, 2), (0, 8)).contiguous(), F.pad(bias, (0, 8))
+        return [kernels().bring(self.small[f"{name}.{k}"]) for k in ("proj.weight", "bias")]
 
     def attend(self, streams, rope, fetch, done, share=0):
         """done(j) is called when piece j of the output is in streams.x. share: with it the video attends sparsely, see run_sparse."""
         run, x = kernels(), streams.x
         attention, both = run.attention(streams.wide[:len(x)]), Q_HEADS * HEAD
-        for j, a, b, m, w in self.pieces("attention", streams, fetch):
+        for _, a, b, m, w in self.pieces("attention", streams, fetch):
             k, v = F.linear(run.norm(x[a:b], w("attention.pre_norm", m)), w("attention.linear_qkv", m)[both:]).chunk(2, 1)
             attention.put(a, k, v, w("attention.k_norm", m), rope[a:b])
         del k, v
         attention.ready()
         if share:
             attention.ready_sparse()
-        sinks = self.small["attention.sinks"].to(DEVICE, non_blocking=True)
-        for j, a, b, m, w in self.pieces("attention", streams, fetch):
+        sinks = run.bring(self.small["attention.sinks"])
+        for numbers, a, b, m, w in self.pieces("attention", streams, fetch, 1 if share else run.TOGETHER):
             y = run.norm(x[a:b], w("attention.pre_norm", m))
             gate, q = torch.sigmoid(F.linear(y.float(), w("attention.linear_g", m))), F.linear(y, w("attention.linear_qkv", m)[:both])
             args = q, w("attention.q_norm", m), rope[a:b], sinks, gate
-            y = attention.run(*args) if m or not share else attention.run_sparse(*args, streams.video, share)
+            y = attention.run_sparse(*args, streams.video, 0 if m else share) if share else attention.run(*args)
             x[a:b] = F.linear(y, w("attention.linear_proj", m))
-            done(j)
+            for j in numbers:
+                done(j)
 
     def feed(self, streams, fetch, done):
         """As attend()."""
         run, x = kernels(), streams.x
         if not self.bank:
-            for j, a, b, m, w in self.pieces("mlp", streams, lambda part: fetch(part, streams.wide)):
+            for numbers, a, b, m, w in self.pieces("mlp", streams, lambda part: fetch(part, streams.wide)):
                 y = run.swiglu7(F.linear(run.norm(x[a:b], w("mlp.pre_norm", m)), w("mlp.gate_up_proj", m)))
                 x[a:b] = F.linear(y, w("mlp.down_proj", m))
-                done(j)
+                done(*numbers)
             return
         latent = streams.wide[:len(x)]
-        for j, a, b, m, w in self.pieces("mlp", streams, fetch):
+        for _, a, b, m, w in self.pieces("mlp", streams, fetch):
             x[a:b] = run.norm(x[a:b], w("mlp.pre_norm", m))
             latent[a:b] = F.linear(x[a:b], w("mlp.split_linear"))
         latent = self.bank(latent, w("mlp.moe_mlp.router"), w("mlp.moe_mlp.router.expert_bias"))
-        for j, a, b, m, w in self.pieces("mlp", streams, fetch):
+        for numbers, a, b, m, w in self.pieces("mlp", streams, fetch):
             y = F.linear(latent[a:b], w("mlp.merge_linear"))
             for kind in ("shared", "modality"):
                 y += F.linear(run.swiglu7(F.linear(x[a:b], w(f"mlp.{kind}_gate_up_proj", m))), w(f"mlp.{kind}_down_proj", m))
             x[a:b] = y
-            done(j)
+            done(*numbers)

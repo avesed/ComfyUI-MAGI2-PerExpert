@@ -39,7 +39,17 @@ def gated(out, lse, q, mean, sinks, gate):
     return (out.float() * (torch.sigmoid(lse - sinks[:, None]) * gate.T)[..., None]).transpose(0, 1).flatten(1).bfloat16()
 
 
+class Stream(torch.xpu.Stream):
+    """A stream for copies, whose waits leave the computing engine alone."""
+
+    def wait_event(self, event):
+        with torch.xpu.stream(self):
+            self.run("wait", self.room, ctypes.c_void_p(event.sycl_event))
+
+
 class Kernels:
+    TOGETHER = 2  # pieces that attention takes at once: Intel's kernel prepares all keys at every call
+
     def __init__(self):
         self.lib = ctypes.CDLL(str(Path(__file__).parent / "libmagi2_experts.so"))
         self.lib.magi2_lock.restype = ctypes.c_void_p
@@ -50,6 +60,17 @@ class Kernels:
         """Tensors go as addresses, integers as C ints, on torch's current queue."""
         return getattr(self.lib, f"magi2_{name}")(ctypes.c_void_p(torch.xpu.current_stream().sycl_queue),
                                                   *(ctypes.c_void_p(a.data_ptr()) if torch.is_tensor(a) else a for a in args))
+
+    def stream(self):
+        stream = Stream()
+        stream.run, stream.room = self, torch.empty(128, dtype=torch.uint8, device="xpu")
+        return stream
+
+    def bring(self, x):
+        """x, floats in page-locked RAM, on the card."""
+        y = torch.empty(x.shape, device="xpu")
+        self("bring", x, y, x.numel())
+        return y
 
     def lock(self, size):
         """The address of page-locked RAM."""

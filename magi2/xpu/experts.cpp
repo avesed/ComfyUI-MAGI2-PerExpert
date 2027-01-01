@@ -393,6 +393,14 @@ extern "C" {
 void* magi2_lock(sycl::queue* q, size_t size) { return sycl::malloc_host(size, *q); }
 void magi2_unlock(sycl::queue* q, void* at) { sycl::free(at, *q); }
 
+// Later copies on q wait for the event. A copy of a few bytes does that on the copy engine; a barrier would hold up the one that computes
+void magi2_wait(sycl::queue* q, uint8_t* room, sycl::event* event) { q->memcpy(room, room + 64, 64, *event); }
+
+// from: page-locked RAM. Done by the computing engine: the copy engine would first finish the large copies it has
+void magi2_bring(sycl::queue* q, const float* from, float* to, int n) {
+  q->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { to[i] = from[i]; });
+}
+
 // x [tokens, HEADS, D] bf16, signs [HEADS, D / 32] -> a INT8 of the same shape, scale [tokens, HEADS]
 void magi2_rotate(sycl::queue* q, const bf16* x, const u32* signs, int8_t* a, float* scale, int tokens) {
   launch(q, tokens, HEADS, [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
@@ -532,40 +540,69 @@ void magi2_collect(sycl::queue* q, const bf16* y, const int* place, bf16* out, i
 // s [tokens, STREAMS, C] bf16, proj [STREAMS * C, 32], bias [32] (24 used) -> x [tokens, C] bf16: the branch's input,
 // gates [tokens, 32]: 4 in, 4 out, the 4 x 4 mix of the streams
 void magi2_mix_in(sycl::queue* q, const bf16* s, const float* proj, const float* bias, bf16* x, float* gates, int tokens) {
-  constexpr int N = 16;  // tokens per thread: they share the loads of proj
-  launch(q, (tokens + N - 1) / N, 1, [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
-    const int t = it.get_global_id(0) * N, rows = std::min(N, tokens - t);
-    const bf16* mine = s + size_t(t) * STREAMS * C;
-    simd<float, 32> h[N], power[N];
-    each<N>([&](auto r) { h[r] = 0; power[r] = 0; });
-    for (int c = 0; c < STREAMS * C; c += RUN) {
-      simd<float, RUN> v[N];
+  constexpr auto BF = xmx::dpas_argument_type::bf16;
+  constexpr int N = 32, THREADS = 16, ALL = STREAMS * C;  // a group has N tokens; its threads share the columns, then the tokens
+  constexpr properties CACHED{cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
+  launch(q, (tokens + N - 1) / N, THREADS, [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+    slm_init<THREADS * N * 128>();
+    const int t = it.get_group(0) * N, rows = std::min(N, tokens - t), me = it.get_local_id(0);
+    const bf16* mine = s + size_t(t) * ALL;
+    simd<float, 128> h[N / 8][2];  // of 8 tokens each 16 sums; the 25th is the sum of squares
+    simd<float, 16> power[N];
+    each<N / 8>([&](auto m) { h[m][0] = h[m][1] = 0; });
+    each<N>([&](auto r) { power[r] = 0; });
+    for (int c = ALL / THREADS * me; c < ALL / THREADS * (me + 1); c += 32) {
+      simd<u32, N * 16> v;
+      each<N, 16>([&](auto r) {
+        v.template select<256, 1>(r * 16) = load_2d<u32, 16, 16>(reinterpret_cast<const u32*>(mine), ALL * 2 - 1, rows - 1, ALL * 2 - 1, c / 2, r, CACHED);
+      });
       each<N>([&](auto r) {
-        v[r] = r < rows ? load_run(mine + size_t(r) * STREAMS * C + c) : simd<float, RUN>(0);
-        each<RUN, 32>([&](auto j) {
-          simd<float, 32> part = v[r].template select<32, 1>(j);
-          power[r] += part * part;
+        simd<u32, 16> two = v.template select<16, 1>(r * 16), low = two << 16, high = two & 0xFFFF0000;
+        simd<float, 16> x0 = low.bit_cast_view<float>(), x1 = high.bit_cast_view<float>();
+        power[r] += x0 * x0;
+        power[r] += x1 * x1;
+      });
+      each<2>([&](auto half) {
+        simd<float, 32> row[16];
+        each<16>([&](auto i) { row[i] = block_load<float, 32>(proj + (c + half * 16 + i) * 32, properties{alignment<64>}); });
+        each<2>([&](auto) {  // proj is the sum of two bf16 matrices
+          simd<u32, 128> w[2];  // [8 pairs of columns] [16 sums]
+          each<8>([&](auto i) {
+            simd<uint16_t, 64> pair;
+            each<2>([&](auto j) {
+              simd<bf16, 32> near = row[i * 2 + j];
+              row[i * 2 + j] -= simd<float, 32>(near);
+              pair.template select<32, 2>(j) = near.template bit_cast_view<uint16_t>();
+            });
+            each<2>([&](auto k) { w[k].template select<16, 1>(i * 16) = pair.template bit_cast_view<u32>().template select<16, 1>(k * 16); });
+          });
+          each<N / 8>([&](auto m) {
+            simd<u32, 64> x8 = v.template bit_cast_view<u32, N, 16>().template select<8, 1, 8, 1>(m * 8, half * 8);
+            each<2>([&](auto k) { h[m][k] = xmx::dpas<8, 8, float, float, u32, u32, BF, BF>(h[m][k], w[k], x8); });
+          });
         });
       });
-      each<RUN>([&](auto j) {
-        simd<float, 32> w = block_load<float, 32>(proj + (c + j) * 32, properties{alignment<64>});
-        each<N>([&](auto r) { h[r] += w * v[r].template replicate_w<32, 1>(j); });
-      });
     }
+    each<N>([&](auto r) { h[r / 8][1][r % 8 * 16 + 8] = reduce<float>(power[r], std::plus<>()); });
+    each<N / 8>([&](auto m) { each<2>([&](auto k) { slm_block_store<float, 128>((me * (N / 8) * 2 + m * 2 + k) * 512, h[m][k]); }); });
+    barrier();
     const simd<float, 32> b = block_load<float, 32>(bias, properties{alignment<4>});
-    each<N>([&](auto r) {
-      if (r >= rows) return;
-      const float mean = reduce<float>(power[r], std::plus<>()) / (STREAMS * C);
-      simd<float, 32> logits = h[r] * rsqrt<float>(mean + 1e-6f) + b, gate = sigmoid(logits);
+    for (int r = N / THREADS * me; r < std::min(N / THREADS * (me + 1), rows); ++r) {
+      simd<float, 32> sum = 0;
+      each<THREADS>([&](auto i) {
+        each<2>([&](auto k) { sum.template select<16, 1>(k * 16) += slm_block_load<float, 16>((i * (N / 8) * 2 + r / 8 * 2 + k) * 512 + r % 8 * 64); });
+      });
+      const float mean = float(sum[24]) / ALL;
+      simd<float, 32> logits = sum * rsqrt<float>(mean + 1e-6f) + b, gate = sigmoid(logits);
       gate.template select<4, 1>(4) *= 2.0f;
       gate.template select<16, 1>(8) = balance(logits.template select<16, 1>(8));
       block_store<float, 32>(gates + size_t(t + r) * 32, gate, properties{alignment<64>});
       for (int c = 0; c < C; c += RUN) {
-        simd<float, RUN> sum = 0;
-        each<STREAMS>([&](auto n) { sum += load_run(mine + (size_t(r) * STREAMS + n) * C + c) * gate.template replicate_w<RUN, 1>(n); });
-        store_run(x + size_t(t + r) * C + c, sum);
+        simd<float, RUN> out = 0;
+        each<STREAMS>([&](auto n) { out += load_run(mine + (size_t(r) * STREAMS + n) * C + c) * gate.template replicate_w<RUN, 1>(n); });
+        store_run(x + size_t(t + r) * C + c, out);
       }
-    });
+    }
   });
 }
 

@@ -105,7 +105,7 @@ class Sampler(io.ComfyNode):
 
         try:
             video, audio = magi2.sample(prompt[0][0][0], (frames, height // 16, width // 16), audio, fps, steps, seed,
-                                        ram or free_ram(), first_frame, solver, cache, progress)
+                                        ram or free_ram(), first_frame, solver, cache, progress=progress)
         finally:
             mm.soft_empty_cache()
         return io.NodeOutput({"samples": space.process_out(video[None])}, {"samples": audio.T[None]}, fps)
