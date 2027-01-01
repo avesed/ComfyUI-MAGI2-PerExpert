@@ -296,7 +296,7 @@
    ],
    "size": [
     340,
-    320
+    344
    ],
    "flags": {},
    "order": 4,
@@ -477,6 +477,23 @@
      "color_on": null,
      "dir": null,
      "label": null,
+     "localized_name": "sparse",
+     "locked": null,
+     "name": "sparse",
+     "nameLocked": null,
+     "removable": null,
+     "shape": null,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "sparse"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
      "localized_name": "first_frame",
      "locked": null,
      "name": "first_frame",
@@ -553,7 +570,8 @@
     8,
     1,
     "randomize",
-    true
+    true,
+    false
    ],
    "widgets_values_named": {
     "width": 640,
@@ -564,7 +582,8 @@
     "steps": 8,
     "seed": 1,
     "control_after_generate": "randomize",
-    "cache": true
+    "cache": true,
+    "sparse": false
    }
   },
   {
