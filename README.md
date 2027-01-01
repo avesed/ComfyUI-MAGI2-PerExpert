@@ -11,8 +11,8 @@ with its own kernels for NVIDIA cards and the Intel Arc B580.
 
 ## What you need
 
-- **Card:** NVIDIA RTX 30, 40 or 50 series with 8 GB (CUDA kernels compile themselves at first use), or an Intel Arc B580. Tested on Linux only; the Intel kernels are built for Linux only
-- **RAM:** 32 GB for the two 12.5 fps clips in the table below, 48 GB for the others. 20 GB get page-locked for the weights, up to 12 GB more for a clip that does not fit in VRAM. More RAM means less reading from disk at every step
+- **Card:** NVIDIA RTX 30, 40 or 50 series with 8 GB (CUDA kernels compile themselves at first use), or an Intel Arc B580 next to a CPU with AVX2. Tested on Linux only; the Intel kernels are built for Linux only
+- **RAM:** 32 GB for the two 12.5 fps clips in the table below, 48 GB for the others. 20 GB get page-locked for the weights, up to 12 GB more for a clip that does not fit in VRAM, 19 GB for the 30 s clip on the Arc. More RAM means less reading from disk at every step
 - **Disk:** 180 GB. What does not fit in RAM is read again at every step, up to 137 GB, so use an NVMe SSD, best PCIe 4.0
 
 ## Install
@@ -57,8 +57,15 @@ Whole clips in ComfyUI on an RTX 3070 with 8 GB, from the prompt to the file, 8 
 - Small clips keep their residual streams on the card, which is why 12.5 fps takes more than 25.
 - All weights were in RAM (170 GB). Per step, the first clip takes 42 s that way; with 22 GB of RAM for the weights and an SSD
   that reads 3.1 GB/s it took 6 s more.
-- An Arc B580 with 45 GB of RAM for the weights and an SSD that reads 0.6 GB/s made the first clip in 24 minutes, without the text encoder.
-- A layer of the first clip takes 1.05 s on the RTX 3070, 0.24 s on the RTX PRO 6000 and 0.98 s on the Arc B580; there are 40.
+- A layer of the first clip takes 1.05 s on the RTX 3070 and 0.24 s on the RTX PRO 6000; there are 40.
+
+Sampling on an Arc B580, with `ram_gb` 45, a PCIe 4.0 SSD and 16 CPU threads:
+
+| Clip | Time | VRAM |
+|---|---|---|
+| 5 s, 896 × 512, 12.5 fps | 4 min | 6.4 GiB |
+| 5 s, 1280 × 720, 25 fps | 23 min | 7.2 GiB |
+| 30 s, 896 × 512, 12.5 fps, `sparse` | 20 min | 9.6 GiB |
 
 ## Against the original
 
@@ -84,15 +91,20 @@ Distance to the original's frames, measured on the MP4 files:
   with so few of them, things can turn up in it that nobody asked for.
 - **`cache`:** the last two of 8 steps compute only the first and last two layers and take over what the others changed before. A
   fifth faster, hardly different. It needs twice the memory for the residual streams: turn it off when RAM is short.
+- **`sparse`** computes only the parts of the video that matter to a token in full and the rest from averages, more of it in the first
+  three of 8 steps. Made for long clips: people, action and camera stay, things in the background can change. On NVIDIA cards
+  it is tested layer by layer, not yet with a whole clip.
 - `ram_gb` 0 takes all free RAM but 6 GB. Give a number when something else needs the RAM.
 
 ## How it works
 
 - Every expert has its own bit width, 1 to 4.5 bits (FITQ 2.0). The kernels decode a slice of an expert to INT8 next to the
   tensor cores and multiply its tokens by it, so the weights are never unpacked in VRAM.
-- Attention is INT8 too, with probabilities rounded to 8 bits per query and tile of 64 keys.
+- Attention is INT8 too, with probabilities rounded to 8 bits per query and tile of 64 keys. On the Arc so are the trunk's linear
+  layers, which leaves the distance to the original as it is (20.3 dB).
 - Weights stream from RAM and disk while the card computes with the ones before. Residual streams (48 KB per
-  token) that do not fit on the card stay in RAM too: each piece visits the card while it computes another one.
+  token) that do not fit on the card stay in RAM too: each piece visits the card while it computes another one. With an Arc the
+  CPU mixes them, so only a layer's input and output travel.
 - `python -m tests.test_attention` compares the attention with PyTorch's in fp32 on your card, `tests.test_solver` checks the solvers.
 
 ## License
