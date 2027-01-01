@@ -363,6 +363,12 @@ void magi2_unlock(sycl::queue* q, void* at) { sycl::free(at, *q); }
 // Later copies on q wait for the event. A copy of a few bytes does that on the copy engine; a barrier would hold up the one that computes
 void magi2_wait(sycl::queue* q, uint8_t* room, sycl::event* event) { q->memcpy(room, room + 64, 64, *event); }
 
+// The end of the copies on q so far: a small copy's own event. A barrier would only tell once the computing engine has nothing else to do
+sycl::event* magi2_mark(sycl::queue* q, uint8_t* room) { return new sycl::event(q->memcpy(room, room + 64, 64)); }
+void magi2_after(sycl::queue* q, sycl::event* event) { q->ext_oneapi_submit_barrier({*event}); }
+void magi2_sync(sycl::event* event) { event->wait(); }
+void magi2_drop(sycl::event* event) { delete event; }
+
 // from: page-locked RAM. Done by the computing engine: the copy engine would first finish the large copies it has
 void magi2_bring(sycl::queue* q, const float* from, float* to, int n) {
   q->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { to[i] = from[i]; });

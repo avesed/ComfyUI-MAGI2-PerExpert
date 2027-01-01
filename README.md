@@ -12,7 +12,7 @@ with its own kernels for NVIDIA cards and the Intel Arc B580.
 ## What you need
 
 - **Card:** NVIDIA RTX 30, 40 or 50 series with 8 GB (CUDA kernels compile themselves at first use), or an Intel Arc B580 next to a CPU with AVX2. Tested on Linux only; the Intel kernels are built for Linux only
-- **RAM:** 32 GB for the two 12.5 fps clips in the table below, 48 GB for the others. 20 GB get page-locked for the weights, up to 12 GB more for a clip that does not fit in VRAM, 19 GB for the 30 s clip on the Arc. More RAM means less reading from disk at every step
+- **RAM:** 32 GB for the two 12.5 fps clips in the table below, 48 GB for the others. 20 GB get page-locked for the weights, up to 12 GB more for a clip that does not fit in VRAM, 21 GB for the 30 s clip on the Arc. More RAM means less reading from disk at every step
 - **Disk:** 180 GB. What does not fit in RAM is read again at every step, up to 137 GB, so use an NVMe SSD, best PCIe 4.0
 
 ## Install

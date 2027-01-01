@@ -13,6 +13,7 @@ from .files import locked, offsets
 
 STREAMS, C, Q_HEADS, KV_HEADS, HEAD = 4, 6144, 64, 8, 128
 PIECE = 2048  # tokens on their way through a branch at once
+SHARE = 512   # of them, for a thread of the CPU
 BF = torch.bfloat16
 
 
@@ -56,7 +57,8 @@ class Streams:
         self.cpu = None
         if not on_card and hasattr(kernels(), "mix_cpu"):
             self.cpu, self.watch, self.jobs = ThreadPoolExecutor(torch.get_num_threads()), ThreadPoolExecutor(1), {}
-            self.room, self.room_gates = locked(tokens * C * 2).view(BF).view(tokens, C).zero_(), torch.empty(tokens, 32)
+            self.room, self.held = (locked(tokens * C * 2).view(BF).view(tokens, C).zero_() for _ in range(2))
+            self.room_gates, self.held_gates, self.late = torch.empty(tokens, 32), torch.empty(tokens, 32), False
 
     @staticmethod
     def bytes(sizes):
@@ -88,12 +90,13 @@ class Streams:
                 self.kept[a:b].copy_(change, non_blocking=True)
         self.free[k] = self.outward.record_event()
 
-    def turn(self, j, mix=None, make=None, take=None, jump=None):
+    def turn(self, j, mix=None, make=None, take=None, jump=None, hold=False):
         """The streams of piece j get the last branch's output, or make(streams, a, b, m) fills them. Then the next branch's
         input comes out of them - mix: see Layer.mix - or take(streams, a, b, m) reads them. jump "keep": their change since
-        split() is kept; "add": it is added to them, in place of the layers between."""
+        split() is kept; "add": it is added to them, in place of the layers between. hold: the card will soon wait for the input, so a CPU
+        that mixes writes the streams only at the next turn."""
         if self.cpu:
-            return self.turn_cpu(j, mix, make, take, jump)
+            return self.turn_cpu(j, mix, make, take, jump, hold)
         (a, b, m), k, run, change = self.pieces[j], j % 3, kernels(), None
         x, gates = self.x[a:], self.gates[a:]
         if make:
@@ -117,43 +120,51 @@ class Streams:
         if j + 1 == len(self.pieces):
             self.source = self.all
 
-    def turn_cpu(self, j, mix, make, take, jump):
-        (a, b, m), k, now = self.pieces[j], j % 3, card.current_stream()
-        source, streams, x, gates = self.source[a:b], self.all[a:b], self.room[a:b], self.room_gates[a:b]
+    def turn_cpu(self, j, mix, make, take, jump, hold):
+        (a, b, m), now = self.pieces[j], card.current_stream()
+        source, streams, x, gates, held = self.source[a:b], self.all[a:b], self.room[a:b], self.room_gates[a:b], self.held[a:b]
+        y, late = held if hold else x, held if self.late else None
         if make:
-            now.wait_event(self.free[k])
-            s = self.slots[k][:b - a]
+            s = self.slots[0][:b - a]
             make(s, a, b, m)
-            source = streams
+            source = streams.copy_(s)
             gates.zero_()[:, 8:24:5] = 1  # the streams as they are
-        self.outward.wait_event(now.record_event())
-        with card.stream(self.outward):
-            (streams if make else x).copy_(s if make else self.x[a:b], non_blocking=True)
-        out = self.outward.record_event()
-        if make:
-            self.free[k] = out
+        computed, change = now.record_event(), jump and self.kept[a:b]
         proj, bias = (None, None) if take else (mix[0][m % len(mix[0])], mix[1])
 
+        def job(at):
+            mine = lambda t: t if t is None else t[at:at + SHARE]
+            kernels().mix_cpu(mine(source), None if hold else mine(streams), mine(change), jump == "add", mine(y), mine(gates), mine(late),
+                              mine(self.held_gates[a:b]), mine(x), proj, bias, len(mine(source)))
+
         @torch.inference_mode()
-        def job(change=jump and self.kept[a:b]):
-            kernels().mix_cpu(source, streams, change, jump == "add", x, gates, proj, bias, b - a)
-            if not take:
-                with card.stream(self.inward):
-                    self.x[a:b].copy_(x, non_blocking=True)
-                return self.inward.record_event()
-        # one thread waits for the card: a wait polls it
-        self.jobs[j] = self.watch.submit(lambda: (out.synchronize(), self.cpu.submit(job))[1])
+        def send():
+            if not make:
+                computed.synchronize()  # a copy that waits for this itself would keep the copy engine from all others
+                with card.stream(self.outward):
+                    y.copy_(self.x[a:b], non_blocking=True)
+                self.outward.record_event().synchronize()
+            return [self.cpu.submit(job, at) for at in range(0, b - a, SHARE)]
+        self.jobs[j] = self.watch.submit(send)  # one thread for all: a wait polls
         if j + 1 == len(self.pieces):
-            self.source = self.all
+            self.source, self.late = self.source if hold else self.all, hold
             for i, piece in enumerate(self.pieces if take else []):
-                self.jobs.pop(i).result().result()
+                self.mixed(i)
                 take(self.load(*piece[:2], i % 3, None)[0], *piece)
                 self.free[i % 3] = now.record_event()
+
+    def mixed(self, j):
+        for job in self.jobs.pop(j).result():
+            job.result()
 
     def wait(self, j):
         """Before x of piece j is read for the first time after turn()."""
         if self.cpu:
-            card.current_stream().wait_event(self.jobs.pop(j).result().result())
+            self.mixed(j)
+            a, b, _ = self.pieces[j]
+            with card.stream(self.inward):
+                self.x[a:b].copy_(self.room[a:b], non_blocking=True)
+            card.current_stream().wait_event(self.inward.record_event())
 
 
 class Layer:

@@ -1,5 +1,6 @@
 """MAGI-2's kernels on the Arc B580 (Xe2): libmagi2_experts.so, built by build.sh."""
 import ctypes
+import weakref
 from pathlib import Path
 
 import torch
@@ -9,17 +10,37 @@ BLOCK, GROUP, TEAM = 64, 512, 128   # as in attention.cpp, TEAM in queries
 
 
 class Stream(torch.xpu.Stream):
-    """A stream for copies, whose waits leave the computing engine alone."""
+    """A stream for copies, whose waits and events leave the computing engine alone."""
 
     def wait_event(self, event):
         with torch.xpu.stream(self):
             self.run("wait", self.room, ctypes.c_void_p(event.sycl_event))
 
+    def record_event(self):
+        return Copied(self)
+
+
+class Copied:
+    """The end of the copies that a Stream has so far, used like an event of PyTorch."""
+
+    def __init__(self, stream):
+        self.run = stream.run
+        with torch.xpu.stream(stream):
+            self.sycl_event = self.run("mark", stream.room)
+        weakref.finalize(self, self.run.lib.magi2_drop, ctypes.c_void_p(self.sycl_event))
+
+    def wait(self, stream):
+        with torch.xpu.stream(stream):
+            self.run("after", ctypes.c_void_p(self.sycl_event))
+
+    def synchronize(self):
+        self.run.lib.magi2_sync(ctypes.c_void_p(self.sycl_event))
+
 
 class Kernels:
     def __init__(self):
         self.lib = ctypes.CDLL(str(Path(__file__).parent / "libmagi2_experts.so"))
-        self.lib.magi2_lock.restype = ctypes.c_void_p
+        self.lib.magi2_lock.restype = self.lib.magi2_mark.restype = ctypes.c_void_p
         torch.backends.mkldnn.deterministic = True  # the same seed gives the same clip
         self.signs = {}
 
@@ -49,9 +70,10 @@ class Kernels:
     def unlock(self, at):
         self("unlock", ctypes.c_void_p(at))
 
-    def mix_cpu(self, source, streams, change, add, x, gates, proj, bias, tokens):
+    def mix_cpu(self, source, streams, change, add, y, gates, late, late_gates, x, proj, bias, tokens):
         """See streams.cpp. All tensors are in RAM."""
-        self.lib.magi2_mix_cpu(*(a if a is None or isinstance(a, int) else ctypes.c_void_p(a.data_ptr()) for a in (source, streams, change, int(add), x, gates, proj, bias, tokens)))
+        self.lib.magi2_mix_cpu(*(a if a is None or isinstance(a, int) else ctypes.c_void_p(a.data_ptr()) for a in
+                                 (source, streams, change, int(add), y, gates, late, late_gates, x, proj, bias, tokens)))
 
     @staticmethod
     def shapes(tokens):

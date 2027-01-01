@@ -95,7 +95,7 @@ class Magi2:
         need = Streams.bytes(sizes) * (2 if jumps else 1)
         card.empty_cache()
         on_card = card.mem_get_info()[0] > need + sum(sizes) * 28800 + 3.7e9  # the streams, the branches' rooms, all else
-        need += sum(sizes) * C * 2 if hasattr(kernels(), "mix_cpu") else 0
+        need += sum(sizes) * C * 4 if hasattr(kernels(), "mix_cpu") else 0
         shelf = Shelf(self.paths, ram if on_card else ram - need)
         try:
             return self.denoise(shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, sparse, on_card, progress)
@@ -173,16 +173,20 @@ class Magi2:
             streams.turn(j, mix, make=make)
         order = [i for i, v in enumerate(self.layers) if jump != "add" or not v.bank]
         for i, following in zip(order, order[1:] + [None]):
-            layer, end = self.layers[i], now()
-            fetch(i, "mlp", end)
-            if layer.bank:
-                layer.bank.start(shelf.get(i)[1])
-            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp", streams)), share if i < LAYERS - 1 else 0)
+            layer, end, mix = self.layers[i], now(), self.layers[i].mix("mlp", streams)
+
+            def attended(j):
+                if j == 0:  # not before the attention has its input, which takes the same way
+                    fetch(i, "mlp", end)
+                    if layer.bank:
+                        layer.bank.start(shelf.get(i)[1])
+                streams.turn(j, mix=mix)
+            layer.attend(streams, rope, partial(bring, i), attended, share if i < LAYERS - 1 else 0)
             free = now()
             if following is None:
                 done = partial(streams.turn, take=take)
             else:
-                done = partial(streams.turn, mix=self.layers[following].mix("attention", streams), jump=jump if following == LAYERS - 2 else None)
+                done = partial(streams.turn, mix=self.layers[following].mix("attention", streams), jump=jump if following == LAYERS - 2 else None, hold=not jump)
             layer.feed(streams, partial(bring, i), done)
             if jump == "keep" and i == 1:
                 streams.split()
