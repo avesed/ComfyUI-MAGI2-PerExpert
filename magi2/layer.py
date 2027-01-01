@@ -28,7 +28,7 @@ def merge(w, a, b):
 
 
 def product(x, w):
-    """x @ w.T, in INT8 if weights() gave w so."""
+    """x @ w.T, w from Layer.weights()."""
     return kernels().linear(kernels().int8(x), w) if isinstance(w, tuple) else F.linear(x, w)
 
 
@@ -157,8 +157,6 @@ class Streams:
 
 
 class Layer:
-    int8 = False  # whether the trunk computes in INT8
-
     def __init__(self, files, lora):
         """files: trunk, and experts of a routed layer. lora: name -> (A, B) of this layer's weights."""
         self.bank, self.lora, start = Bank(files[1]) if len(files) > 1 else None, lora, offsets(files[0])
@@ -210,9 +208,11 @@ class Layer:
             self.bank.slots = self.bank.data = None
 
     def weights(self, part):
-        """name, modality, rows -> weight, a pair if it is INT8. A weight with a row block per modality has three, any other one is for all."""
+        """name, modality, rows -> weight, a matrix in INT8 as a pair if the card has a kernel for it. A weight with a row block per modality has
+        three, any other one is for all."""
         card.current_stream().wait_event(self.ready[part])
-        w = {k: kernels().int8(t, 1) if self.int8 and t.dtype == BF and t.dim() == 2 else (t,) for k, t in self.w[part].items()}
+        int8 = getattr(kernels(), "int8", None)
+        w = {k: int8(t, 1) if int8 and t.dtype == BF and t.dim() == 2 else (t,) for k, t in self.w[part].items()}
 
         def get(name, m=None, rows=slice(None)):
             t = w[f"{name}.weight" if f"{name}.weight" in w else name]
