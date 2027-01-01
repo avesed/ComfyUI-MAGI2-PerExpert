@@ -10,8 +10,8 @@ import torch
 
 from .card import kernels
 
-READERS, BLOCK = 8, 16 << 20  # threads that read a file, bytes they take at a time
-SPARE = 2                     # buffers that the layers which do not stay take turns in
+READERS = 8  # threads that read a file, each its share in one go: while the card's libraries hold the GIL none could start another
+SPARE = 2    # buffers that the layers which do not stay take turns in
 
 
 def locked(size):
@@ -24,18 +24,19 @@ def locked(size):
 
 def read(path, buffer):
     size = os.path.getsize(path)
+    share = -(-size // READERS)
 
-    def block(at):
-        view = memoryview(buffer.numpy())[at:min(at + BLOCK, size)]
+    def part(at):
+        view = memoryview(buffer.numpy())[at:min(at + share, size)]
         with open(path, "rb", buffering=0) as f:
             f.seek(at)
             while n := f.readinto(view):
                 view = view[n:]
             if hasattr(os, "posix_fadvise"):  # not a second copy in the page cache
-                os.posix_fadvise(f.fileno(), at, BLOCK, os.POSIX_FADV_DONTNEED)
+                os.posix_fadvise(f.fileno(), at, share, os.POSIX_FADV_DONTNEED)
 
     with ThreadPoolExecutor(READERS) as pool:
-        list(pool.map(block, range(0, size, BLOCK)))
+        list(pool.map(part, range(0, size, share)))
     return buffer
 
 
