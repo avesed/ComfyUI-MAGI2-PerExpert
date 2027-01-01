@@ -3,4 +3,4 @@
 # An ahead-of-time build ignores the kernels' own grf_size, so 256 registers are asked for here.
 cd "$(dirname "$0")"
 icpx -fsycl -std=c++20 -O3 -shared -fPIC -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen \
-  -Xs "-device bmg-g21 -options -ze-opt-large-register-file" experts.cpp attention.cpp -o libmagi2_experts.so
+  -Xs "-device bmg-g21 -options -ze-opt-large-register-file" experts.cpp attention.cpp streams.cpp -o libmagi2_experts.so

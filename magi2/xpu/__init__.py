@@ -48,6 +48,10 @@ class Kernels:
     def unlock(self, at):
         self("unlock", ctypes.c_void_p(at))
 
+    def mix_cpu(self, source, streams, change, add, x, gates, proj, bias, tokens):
+        """See streams.cpp. All tensors are in RAM."""
+        self.lib.magi2_mix_cpu(*(a if a is None or isinstance(a, int) else ctypes.c_void_p(a.data_ptr()) for a in (source, streams, change, int(add), x, gates, proj, bias, tokens)))
+
     @staticmethod
     def shapes(tokens):
         """The parts that count and place want their counts in, the length of a head's plan."""

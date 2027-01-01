@@ -12,7 +12,7 @@ from safetensors.torch import load_file
 from .card import DEVICE, card, kernels
 from .experts import new
 from .files import Shelf
-from .layer import Layer, Streams
+from .layer import C, Layer, Streams
 from .solver import SOLVERS
 
 LAYERS, VIDEO, AUDIO = 40, 48, 64  # latent channels
@@ -95,6 +95,7 @@ class Magi2:
         need = Streams.bytes(sizes) * (2 if jumps else 1)
         card.empty_cache()
         on_card = card.mem_get_info()[0] > need + sum(sizes) * 28800 + 3.7e9  # the streams, the branches' rooms, all else
+        need += sum(sizes) * C * 2 if hasattr(kernels(), "mix_cpu") else 0
         shelf = Shelf(self.paths, ram if on_card else ram - need)
         try:
             return self.denoise(shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, sparse, on_card, progress)
@@ -167,7 +168,7 @@ class Magi2:
             """Of a dense layer. What is queued may still use the memory."""
             self.layers[i].fetch(part, shelf.get(i)[0], self.copies, self.layers[i].slot(part, memory), now())
 
-        before, mix = now(), self.layers[0].mix("attention")
+        before, mix = now(), self.layers[0].mix("attention", streams)
         for j in range(len(streams.pieces)):
             streams.turn(j, mix, make=make)
         order = [i for i, v in enumerate(self.layers) if jump != "add" or not v.bank]
@@ -176,12 +177,12 @@ class Magi2:
             fetch(i, "mlp", end)
             if layer.bank:
                 layer.bank.start(shelf.get(i)[1])
-            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp")), share if layer.bank else 0)
+            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp", streams)), share if layer.bank else 0)
             free = now()
             if following is None:
                 done = partial(streams.turn, take=take)
             else:
-                done = partial(streams.turn, mix=self.layers[following].mix("attention"), jump=jump if following == LAYERS - 2 else None)
+                done = partial(streams.turn, mix=self.layers[following].mix("attention", streams), jump=jump if following == LAYERS - 2 else None)
             layer.feed(streams, partial(bring, i), done)
             if jump == "keep" and i == 1:
                 streams.split()

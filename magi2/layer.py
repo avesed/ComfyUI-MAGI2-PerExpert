@@ -1,6 +1,7 @@
 """One layer: attention, then experts (layers 2-37) or a dense MLP. Tokens stay sorted by modality: video, audio, text."""
 import math
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 import torch.nn.functional as F
@@ -28,8 +29,9 @@ def merge(w, a, b):
 
 class Streams:
     """The residual streams [tokens, STREAMS * C], on the card or in RAM. From RAM a piece of them is on the card only while a
-    branch's output goes in and the next branch's input comes out, and travels while the card computes other pieces.
-    x [tokens, C]: a branch's input, then its output. wide [tokens, 8192]: room for the branches."""
+    branch's output goes in and the next branch's input comes out, and travels while the card computes other pieces. Where the
+    kernels have mix_cpu() it stays in RAM: only output and input travel, the CPU does the rest.
+    x [tokens, C]: a branch's input (after wait()), then its output. wide [tokens, 8192]: room for the branches."""
 
     def __init__(self, sizes, weights, jumps, on_card):
         """weights: bytes that have to fit into wide. jumps: whether steps will jump over layers, see turn()."""
@@ -46,6 +48,10 @@ class Streams:
             self.slots, self.changes = ([new(PIECE, STREAMS * C, dtype=BF) for _ in range(3)] if on else None for on in (True, jumps))
             self.free = [card.current_stream().record_event()] * 3
             self.inward, self.outward = kernels().stream(), kernels().stream()
+        self.cpu = None
+        if not on_card and hasattr(kernels(), "mix_cpu"):
+            self.cpu, self.watch, self.jobs = ThreadPoolExecutor(torch.get_num_threads()), ThreadPoolExecutor(1), {}
+            self.room, self.room_gates = locked(tokens * C * 2).view(BF).view(tokens, C).zero_(), torch.empty(tokens, 32)
 
     @staticmethod
     def bytes(sizes):
@@ -81,6 +87,8 @@ class Streams:
         """The streams of piece j get the last branch's output, or make(streams, a, b, m) fills them. Then the next branch's
         input comes out of them - mix: see Layer.mix - or take(streams, a, b, m) reads them. jump "keep": their change since
         split() is kept; "add": it is added to them, in place of the layers between."""
+        if self.cpu:
+            return self.turn_cpu(j, mix, make, take, jump)
         (a, b, m), k, run, change = self.pieces[j], j % 3, kernels(), None
         x, gates = self.x[a:], self.gates[a:]
         if make:
@@ -103,6 +111,44 @@ class Streams:
         self.store(a, b, k, s, change if jump == "keep" else None)
         if j + 1 == len(self.pieces):
             self.source = self.all
+
+    def turn_cpu(self, j, mix, make, take, jump):
+        (a, b, m), k, now = self.pieces[j], j % 3, card.current_stream()
+        source, streams, x, gates = self.source[a:b], self.all[a:b], self.room[a:b], self.room_gates[a:b]
+        if make:
+            now.wait_event(self.free[k])
+            s = self.slots[k][:b - a]
+            make(s, a, b, m)
+            source = streams
+            gates.zero_()[:, 8:24:5] = 1  # the streams as they are
+        self.outward.wait_event(now.record_event())
+        with card.stream(self.outward):
+            (streams if make else x).copy_(s if make else self.x[a:b], non_blocking=True)
+        out = self.outward.record_event()
+        if make:
+            self.free[k] = out
+        proj, bias = (None, None) if take else (mix[0][m % len(mix[0])], mix[1])
+
+        @torch.inference_mode()
+        def job(change=jump and self.kept[a:b]):
+            kernels().mix_cpu(source, streams, change, jump == "add", x, gates, proj, bias, b - a)
+            if not take:
+                with card.stream(self.inward):
+                    self.x[a:b].copy_(x, non_blocking=True)
+                return self.inward.record_event()
+        # one thread waits for the card: a wait polls it
+        self.jobs[j] = self.watch.submit(lambda: (out.synchronize(), self.cpu.submit(job))[1])
+        if j + 1 == len(self.pieces):
+            self.source = self.all
+            for i, piece in enumerate(self.pieces if take else []):
+                self.jobs.pop(i).result().result()
+                take(self.load(*piece[:2], i % 3, None)[0], *piece)
+                self.free[i % 3] = now.record_event()
+
+    def wait(self, j):
+        """Before x of piece j is read for the first time after turn()."""
+        if self.cpu:
+            card.current_stream().wait_event(self.jobs.pop(j).result().result())
 
 
 class Layer:
@@ -179,16 +225,17 @@ class Layer:
             yield j, a, b, m, w
         self.w.pop(part, None)
 
-    def mix(self, half):
+    def mix(self, half, streams):
         """The weights with which the input of half this layer comes out of the streams: of each modality or of all, and the bias."""
         name = {"attention": "mhc_attn", "mlp": "mhc_mlp"}[half]
-        return [kernels().bring(self.small[f"{name}.{k}"]) for k in ("proj.weight", "bias")]
+        return [self.small[f"{name}.{k}"] if streams.cpu else kernels().bring(self.small[f"{name}.{k}"]) for k in ("proj.weight", "bias")]
 
     def attend(self, streams, rope, fetch, done, share=0):
         """done(j) is called when piece j of the output is in streams.x. share: with it the video attends sparsely, see the kernels' run()."""
         run, x = kernels(), streams.x
         attention, both = run.attention(streams.wide[:len(x)]), Q_HEADS * HEAD
-        for _, a, b, m, w in self.pieces("attention", streams, fetch):
+        for j, a, b, m, w in self.pieces("attention", streams, fetch):
+            streams.wait(j)
             k, v = F.linear(run.norm(x[a:b], w("attention.pre_norm", m)), w("attention.linear_qkv", m)[both:]).chunk(2, 1)
             attention.put(a, k, v, w("attention.k_norm", m), rope[a:b])
         del k, v
@@ -207,12 +254,14 @@ class Layer:
         run, x = kernels(), streams.x
         if not self.bank:
             for j, a, b, m, w in self.pieces("mlp", streams, lambda part: fetch(part, streams.wide)):
+                streams.wait(j)
                 y = run.swiglu7(F.linear(run.norm(x[a:b], w("mlp.pre_norm", m)), w("mlp.gate_up_proj", m)))
                 x[a:b] = F.linear(y, w("mlp.down_proj", m))
                 done(j)
             return
         latent = streams.wide[:len(x)]
-        for _, a, b, m, w in self.pieces("mlp", streams, fetch):
+        for j, a, b, m, w in self.pieces("mlp", streams, fetch):
+            streams.wait(j)
             x[a:b] = run.norm(x[a:b], w("mlp.pre_norm", m))
             latent[a:b] = F.linear(x[a:b], w("mlp.split_linear"))
         latent = self.bank(latent, w("mlp.moe_mlp.router"), w("mlp.moe_mlp.router.expert_bias"))
