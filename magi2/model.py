@@ -85,8 +85,8 @@ class Magi2:
     @torch.inference_mode()
     def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, solver="unipc", cache=False, sparse=False, progress=lambda done, total: None):
         """text [words, 5120], grid: latent frames, height, width; first_frame [48, 1, height, width]; ram: bytes for the
-        layers. solver: see solver.py; cache: with its jumps. sparse: the routed layers approximate the parts of the video that get
-        little attention, in the first steps, which decide what is in the picture, fewer of them.
+        layers. solver: see solver.py; cache: with its jumps. sparse: all layers but the last, which needs them for the contrast, approximate the
+        parts of the video that get little attention, in the first steps, which decide what is in the picture, fewer of them.
         progress(done, total) counts layers and may raise. Returns video [48, *grid] (mean 0, variance 1) and audio
         [audio, 64] (as its decoder wants it)."""
         sizes = [math.prod(grid), audio, len(text)]
@@ -177,7 +177,7 @@ class Magi2:
             fetch(i, "mlp", end)
             if layer.bank:
                 layer.bank.start(shelf.get(i)[1])
-            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp", streams)), share if layer.bank else 0)
+            layer.attend(streams, rope, partial(bring, i), partial(streams.turn, mix=layer.mix("mlp", streams)), share if i < LAYERS - 1 else 0)
             free = now()
             if following is None:
                 done = partial(streams.turn, take=take)
