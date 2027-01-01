@@ -21,6 +21,7 @@ class Kernels:
         self.lib = ctypes.CDLL(str(Path(__file__).parent / "libmagi2_experts.so"))
         self.lib.magi2_lock.restype = ctypes.c_void_p
         torch.backends.mkldnn.deterministic = True  # the same seed gives the same clip
+        self.signs = {}
 
     def __call__(self, name, *args):
         """Tensors go as addresses, integers as C ints, on torch's current queue."""
@@ -72,6 +73,20 @@ class Kernels:
         self("swiglu", x, out, len(x), out.shape[1])
         return out
 
+    def int8(self, x, tiled=0):
+        """x [n, K] bf16 -> INT8 for linear(), the weights tiled, and the scale of every row."""
+        if x.shape[1] not in self.signs:
+            self.signs[x.shape[1]] = torch.randint(-2 ** 31, 2 ** 31, (x.shape[1] // 32,), generator=torch.Generator().manual_seed(0)).to("xpu", torch.int32)
+        out, scale = torch.empty(x.shape, dtype=torch.int8, device="xpu"), torch.empty(len(x), device="xpu")
+        self("to_int8", x, self.signs[x.shape[1]], out, scale, *x.shape, tiled)
+        return out, scale
+
+    def linear(self, x, w):
+        """x and w: see int8()."""
+        out = torch.empty(len(x[0]), len(w[0]), dtype=torch.bfloat16, device="xpu")
+        self("linear", *x, *w, out, *x[0].shape, len(w[0]))
+        return out
+
     def attention(self, room):
         return Attention(self, room)
 
@@ -113,20 +128,20 @@ class Attention:
         rows, tokens = len(q), self.k.shape[1]
         q, raw, out = q.new_empty(HEADS, rows, HEAD), q, q.new_empty(rows, HEADS, HEAD)
         self.run_kernel("rope", raw, q_norm, rope, q, rows, HEADS, rows)
-        level = self.wanted = far = far_sum = None
+        near_k = near_v = near_scale = bias = level = self.wanted = None
         if share:
-            middle = torch.stack([part.mean(1, dtype=torch.float32) for part in q.split(GROUP, 1)], 1).bfloat16()  # [HEADS, groups, HEAD]
-            teams, n, blocks = -(-rows // TEAM), HEADS // KV_HEADS * middle.shape[1], -(-tokens // BLOCK)
-            windows = -(-blocks // 16)
-            near_k, near_v = q.new_empty(2, KV_HEADS, n, blocks, HEAD)
-            total, bias = torch.full((2, KV_HEADS, n, windows * 16), -1e30, device="xpu")
-            self.run_kernel("glance", middle, self.k, self.v, near_k, near_v, total, bias, n, tokens, windows * 16)
-            level = total.amax(-1)
-            bias -= level[..., None]
-            self.wanted = torch.empty(HEADS, teams, windows, dtype=torch.int32, device="xpu")
-            far, far_sum = torch.empty(HEADS, rows, HEAD, device="xpu"), torch.empty(HEADS, rows, device="xpu")
-            self.run_kernel("far", q, near_k, near_v, bias, level, self.mean, sinks, self.wanted, far, far_sum, HEADS, rows, blocks, video // BLOCK,
-                            round(share * 1e6))
-        self.run_kernel("near", q, self.k8, self.k_scale, self.v8, self.v_scale, self.mean, sinks, gate, level, self.wanted, far, far_sum, out,
-                        HEADS, rows, tokens)
+            middle = torch.stack([part.mean(1, dtype=torch.float32) for part in q.split(GROUP, 1)], 1)  # [HEADS, groups, HEAD]
+            scale = middle.abs().amax(-1, keepdim=True).clamp_(min=1e-30) / 127
+            n, blocks, video = HEADS // KV_HEADS * middle.shape[1], self.k_scale.shape[1], video // BLOCK
+            width = -(-blocks // BLOCK) * BLOCK
+            near_k, near_v = torch.empty(2, KV_HEADS, n, width, HEAD, dtype=torch.int8, device="xpu")
+            near_scale, (total, bias) = self.k_scale.amax(1), torch.full((2, KV_HEADS, n, width), -1e30, device="xpu")
+            self.run_kernel("glance", (middle / scale).round_().to(torch.int8), scale, self.k8, self.k_scale, self.v8, near_k, near_v, near_scale, total, bias,
+                            n, blocks, width)
+            level, block = total.amax(-1), torch.arange(width, device="xpu").view(-1, 16)
+            always = (((block >= video) & (block < blocks)) << block % 16).sum(1, dtype=torch.int32)
+            self.wanted = always.repeat(HEADS, -(-rows // TEAM), 1)
+            self.run_kernel("choose", q, near_k, near_scale, bias, level, self.mean, sinks, self.wanted, HEADS, rows, width // BLOCK, round(share * 1e6))
+        self.run_kernel("near", q, self.k8, self.k_scale, self.v8, self.v_scale, near_k, near_v, near_scale, bias, level, self.wanted, self.mean, sinks, gate,
+                        out, HEADS, rows, tokens)
         return out.flatten(1)

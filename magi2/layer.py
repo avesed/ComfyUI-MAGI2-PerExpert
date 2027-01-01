@@ -27,6 +27,11 @@ def merge(w, a, b):
         rows.copy_(torch.addmm(rows.float(), part, a))
 
 
+def product(x, w):
+    """x @ w.T, in INT8 if weights() gave w so."""
+    return kernels().linear(kernels().int8(x), w) if isinstance(w, tuple) else F.linear(x, w)
+
+
 class Streams:
     """The residual streams [tokens, STREAMS * C], on the card or in RAM. From RAM a piece of them is on the card only while a
     branch's output goes in and the next branch's input comes out, and travels while the card computes other pieces. Where the
@@ -152,6 +157,8 @@ class Streams:
 
 
 class Layer:
+    int8 = False  # whether the trunk computes in INT8
+
     def __init__(self, files, lora):
         """files: trunk, and experts of a routed layer. lora: name -> (A, B) of this layer's weights."""
         self.bank, self.lora, start = Bank(files[1]) if len(files) > 1 else None, lora, offsets(files[0])
@@ -203,13 +210,16 @@ class Layer:
             self.bank.slots = self.bank.data = None
 
     def weights(self, part):
-        """name, modality -> weight. A weight with a row block per modality has three, any other one is for all."""
+        """name, modality, rows -> weight, a pair if it is INT8. A weight with a row block per modality has three, any other one is for all."""
         card.current_stream().wait_event(self.ready[part])
+        w = {k: kernels().int8(t, 1) if self.int8 and t.dtype == BF and t.dim() == 2 else (t,) for k, t in self.w[part].items()}
 
-        def get(name, m=None):
-            w = self.w[part]
+        def get(name, m=None, rows=slice(None)):
             t = w[f"{name}.weight" if f"{name}.weight" in w else name]
-            return t.chunk(3)[m] if self.bank and name.startswith(("mlp.pre_norm", "mlp.modality")) else t
+            if self.bank and name.startswith(("mlp.pre_norm", "mlp.modality")):
+                t = [x.chunk(3)[m] for x in t]
+            t = tuple(x[rows] for x in t)
+            return t if len(t) > 1 else t[0]
         return get
 
     def pieces(self, half, streams, fetch):
@@ -236,17 +246,17 @@ class Layer:
         attention, both = run.attention(streams.wide[:len(x)]), Q_HEADS * HEAD
         for j, a, b, m, w in self.pieces("attention", streams, fetch):
             streams.wait(j)
-            k, v = F.linear(run.norm(x[a:b], w("attention.pre_norm", m)), w("attention.linear_qkv", m)[both:]).chunk(2, 1)
+            k, v = product(run.norm(x[a:b], w("attention.pre_norm", m)), w("attention.linear_qkv", m, slice(both, None))).chunk(2, 1)
             attention.put(a, k, v, w("attention.k_norm", m), rope[a:b])
         del k, v
         attention.ready()
         sinks = run.bring(self.small["attention.sinks"])
         for j, a, b, m, w in self.pieces("attention", streams, fetch):
             y = run.norm(x[a:b], w("attention.pre_norm", m))
-            gate, q = torch.sigmoid(F.linear(y.float(), w("attention.linear_g", m))), F.linear(y, w("attention.linear_qkv", m)[:both])
+            gate, q = torch.sigmoid(F.linear(y.float(), w("attention.linear_g", m))), product(y, w("attention.linear_qkv", m, slice(both)))
             sparse = {"video": streams.video, "share": share} if share and m == 0 else {}
             y = attention.run(q, w("attention.q_norm", m), rope[a:b], sinks, gate, **sparse)
-            x[a:b] = F.linear(y, w("attention.linear_proj", m))
+            x[a:b] = product(y, w("attention.linear_proj", m))
             done(j)
 
     def feed(self, streams, fetch, done):
@@ -255,19 +265,19 @@ class Layer:
         if not self.bank:
             for j, a, b, m, w in self.pieces("mlp", streams, lambda part: fetch(part, streams.wide)):
                 streams.wait(j)
-                y = run.swiglu7(F.linear(run.norm(x[a:b], w("mlp.pre_norm", m)), w("mlp.gate_up_proj", m)))
-                x[a:b] = F.linear(y, w("mlp.down_proj", m))
+                y = run.swiglu7(product(run.norm(x[a:b], w("mlp.pre_norm", m)), w("mlp.gate_up_proj", m)))
+                x[a:b] = product(y, w("mlp.down_proj", m))
                 done(j)
             return
         latent = streams.wide[:len(x)]
         for j, a, b, m, w in self.pieces("mlp", streams, fetch):
             streams.wait(j)
             x[a:b] = run.norm(x[a:b], w("mlp.pre_norm", m))
-            latent[a:b] = F.linear(x[a:b], w("mlp.split_linear"))
+            latent[a:b] = product(x[a:b], w("mlp.split_linear"))
         latent = self.bank(latent, w("mlp.moe_mlp.router"), w("mlp.moe_mlp.router.expert_bias"))
         for j, a, b, m, w in self.pieces("mlp", streams, fetch):
-            y = F.linear(latent[a:b], w("mlp.merge_linear"))
+            y = product(latent[a:b], w("mlp.merge_linear"))
             for kind in ("shared", "modality"):
-                y += F.linear(run.swiglu7(F.linear(x[a:b], w(f"mlp.{kind}_gate_up_proj", m))), w(f"mlp.{kind}_down_proj", m))
+                y += product(run.swiglu7(product(x[a:b], w(f"mlp.{kind}_gate_up_proj", m))), w(f"mlp.{kind}_down_proj", m))
             x[a:b] = y
             done(j)

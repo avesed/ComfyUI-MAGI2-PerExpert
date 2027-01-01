@@ -175,28 +175,6 @@ ESIMD_INLINE void decode_any(int code, const u32* p, int tile, u32 slm) {
 
 // ---- Rotation and INT8 rounding of the activations ----
 
-// Fast Walsh-Hadamard transform of the N values from x[AT] on in natural order, not normalized
-template <int AT, int N, int ALL>
-ESIMD_INLINE void hadamard(simd<float, 32> (&x)[ALL]) {
-  each<N / 32>([&](auto i) {
-    each<5>([&](auto) {
-      simd<float, 16> a = x[AT + i].template select<16, 2>(0), b = x[AT + i].template select<16, 2>(1);
-      x[AT + i].template select<16, 1>(0) = a + b;
-      x[AT + i].template select<16, 1>(16) = a - b;
-    });
-  });
-  each<5>([&](auto s) {
-    constexpr int h = 1 << s;
-    if constexpr (32 * h < N)
-      each<N / 64>([&](auto n) {
-        constexpr int j = AT + n / h * 2 * h + n % h;
-        simd<float, 32> a = x[j], b = x[j + h];
-        x[j] = a + b;
-        x[j + h] = a - b;
-      });
-  });
-}
-
 // One row of bf16 -> sign flips, Hadamard blocks of ROT, INT8 with one scale per row
 template <int N, int ROT>
 ESIMD_INLINE void rotate_row(const bf16* in, const u32* signs, int8_t* out, float* scale, float weight = 1) {
