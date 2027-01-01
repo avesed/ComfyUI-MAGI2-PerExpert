@@ -84,13 +84,13 @@ class Sampler(io.ComfyNode):
                     io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
                     io.Boolean.Input("cache", default=True, tooltip="The last quarter of unipc's steps skip the experts: a fifth faster, hardly "
                                      "different. euler: six of 16 steps, a third faster, slightly different."),
-                    io.Boolean.Input("sparse", default=False, tooltip="Approximates the attention to parts of the video that matter little. "
-                                     "Pays off in long or large clips; slightly less contrast."),
+                    io.Boolean.Input("sparse", default=False, optional=True, tooltip="Approximates the attention to parts of the video that matter little. "
+                                     "Pays off in long or large clips; the background can change."),
                     io.Latent.Input("first_frame", optional=True, tooltip="An image of the clip's size through VAE Encode (Wan 2.2 VAE).")],
             outputs=[io.Latent.Output(display_name="video"), io.Latent.Output(display_name="audio"), io.Float.Output(display_name="fps")])
 
     @classmethod
-    def execute(cls, model, prompt, width, height, seconds, fps, solver, steps, seed, cache, sparse, first_frame=None):
+    def execute(cls, model, prompt, width, height, seconds, fps, solver, steps, seed, cache, sparse=False, first_frame=None):
         (magi2, ram), fps = model, float(fps)
         frames, audio = latent_lengths(seconds, fps)
         space = comfy.latent_formats.Wan22()
