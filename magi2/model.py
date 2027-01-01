@@ -83,10 +83,10 @@ class Magi2:
         self.layers = [Layer(paths, lora) for paths, lora in zip(self.paths, loras)]
 
     @torch.inference_mode()
-    def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, solver="unipc", cache=False, sparse=None, progress=lambda done, total: None):
+    def sample(self, text, grid, audio, fps, steps, seed, ram, first_frame=None, solver="unipc", cache=False, sparse=False, progress=lambda done, total: None):
         """text [words, 5120], grid: latent frames, height, width; first_frame [48, 1, height, width]; ram: bytes for the
-        layers. solver: see solver.py; cache: with its jumps. sparse: for every step the share of a video token's attention below
-        which the routed layers approximate it, 0 for none; the last layer would lose contrast.
+        layers. solver: see solver.py; cache: with its jumps. sparse: the routed layers approximate the parts of the video that get
+        little attention, in the first steps, which decide what is in the picture, fewer of them.
         progress(done, total) counts layers and may raise. Returns video [48, *grid] (mean 0, variance 1) and audio
         [audio, 64] (as its decoder wants it)."""
         sizes = [math.prod(grid), audio, len(text)]
@@ -97,7 +97,7 @@ class Magi2:
         on_card = card.mem_get_info()[0] > need + sum(sizes) * 28800 + 3.7e9  # the streams, the branches' rooms, all else
         shelf = Shelf(self.paths, ram if on_card else ram - need)
         try:
-            return self.denoise(shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, sparse or [0] * steps, on_card, progress)
+            return self.denoise(shelf, sizes, text, grid, fps, steps, seed, first_frame, solver, jumps, sparse, on_card, progress)
         finally:
             card.synchronize()
             shelf.close()
@@ -145,7 +145,8 @@ class Magi2:
                         change[m][first:first + len(p)] = F.linear(p * torch.rsqrt(p.square().mean(-1, keepdim=True) + 1e-6),
                                                                    adapters[f"final_linear_{('video', 'audio')[m]}.weight"])
             jump = "add" if step in jumps else "keep" if step + 1 in jumps else None
-            self.run(shelf, streams, make, take, rope, jump, sparse[step], lambda layer: progress(step * LAYERS + layer, steps * LAYERS))
+            share = (0.002 if step < steps * 3 / 8 else 0.01) if sparse else 0
+            self.run(shelf, streams, make, take, rope, jump, share, lambda layer: progress(step * LAYERS + layer, steps * LAYERS))
             video = solvers["video"].step(step, video, change[0][order.argsort()].T.view_as(video))
             audio = solvers["audio"].step(step, audio, change[1])
         if first_frame is not None:
