@@ -12,7 +12,7 @@ with its own kernels for NVIDIA cards and the Intel Arc B580.
 ## What you need
 
 - **Card:** NVIDIA RTX 30, 40 or 50 series with 8 GB (CUDA kernels compile themselves at first use), or an Intel Arc B580 next to a CPU with AVX2. Tested on Linux only; the Intel kernels are built for Linux only
-- **RAM:** 32 GB for the two 12.5 fps clips in the table below, 48 GB for the others. 20 GB get page-locked for the weights, up to 12 GB more for a clip that does not fit in VRAM, 21 GB for the 30 s clip on the Arc. More RAM means less reading from disk at every step
+- **RAM:** 32 GB for the 5 s and 10 s clips with 12.5 fps in the table below, 48 GB for the others. 20 GB get page-locked for the weights, up to 13 GB more for a clip that does not fit in VRAM, 21 GB for the 30 s clip on the Arc. More RAM means less reading from disk at every step
 - **Disk:** 180 GB. What does not fit in RAM is read again at every step, up to 137 GB, so use an NVMe SSD, best PCIe 4.0
 
 ## Install
@@ -52,11 +52,13 @@ Whole clips in ComfyUI on an RTX 3070 with 8 GB, from the prompt to the file, 8 
 | 10 s, 640 × 384, 12.5 fps | 9 min | 6.4 GiB |
 | 10 s, 640 × 384, 25 fps | 15 min | 4.8 GiB |
 | 5 s, 1280 × 720, 25 fps | 34 min | 6.3 GiB |
+| 30 s, 768 × 448, 12.5 fps, `sparse`, sampling alone | 21 min | 6.8 GiB |
 
+- 30 s at 896 × 512 do not fit in 8 GB.
 - The text encoder and the VAE are ComfyUI's and take what is free, 7.7 GiB at most here.
 - Small clips keep their residual streams on the card, which is why 12.5 fps takes more than 25.
-- All weights were in RAM (170 GB). Per step, the first clip takes 42 s that way; with 22 GB of RAM for the weights and an SSD
-  that reads 3.1 GB/s it took 6 s more.
+- All weights were in RAM (170 GB; 65 GB of RAM for the 30 s clip). Per step, the first clip takes 42 s that way; with 22 GB of
+  RAM for the weights and an SSD that reads 3.1 GB/s it took 6 s more.
 - A layer of the first clip takes 1.05 s on the RTX 3070 and 0.24 s on the RTX PRO 6000; there are 40.
 
 Sampling on an Arc B580, with `ram_gb` 45, a PCIe 4.0 SSD and 16 CPU threads:
@@ -92,8 +94,7 @@ Distance to the original's frames, measured on the MP4 files:
 - **`cache`:** the last two of 8 steps compute only the first and last two layers and take over what the others changed before. A
   fifth faster, hardly different. It needs twice the memory for the residual streams: turn it off when RAM is short.
 - **`sparse`** computes only the parts of the video that matter to a token in full and the rest from averages, more of it in the first
-  three of 8 steps. Made for long clips: people, action and camera stay, things in the background can change. On NVIDIA cards
-  it is tested layer by layer, not yet with a whole clip.
+  three of 8 steps. Made for long clips: people, action and camera stay, things in the background can change.
 - `ram_gb` 0 takes all free RAM but 6 GB. Give a number when something else needs the RAM.
 
 ## How it works
