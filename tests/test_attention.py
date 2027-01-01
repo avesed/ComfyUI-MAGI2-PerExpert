@@ -34,15 +34,15 @@ def test_attention(tokens=1000):
         attention.put(at, *(t[part].flatten(1).to(BF) for t in (k, v)), ones, rope[part])
     attention.ready()
     right = reference(q, k, v, rope, sinks, gate)
-    ways = {"attention": attention.run}
-    if hasattr(attention, "run_sparse"):  # with every block computed
-        attention.ready_sparse()
-        ways["sparse attention"] = lambda *args: attention.run_sparse(*args, tokens, 0)
-    for name, run in ways.items():
-        out = torch.cat([run(q[at:at + 300].flatten(1).to(BF), ones, rope[at:at + 300], sinks, gate[at:at + 300]) for at in range(0, tokens, 300)])
+    def check(name, run, *args):
+        out = torch.cat([run(q[at:at + 300].flatten(1).to(BF), ones, rope[at:at + 300], sinks, gate[at:at + 300], *args) for at in range(0, tokens, 300)])
         error = ((out.float() - right).norm() / right.norm()).item()
         print(f"{name} differs by {error:.2%}")
         assert error < 0.03
+
+    check("attention", attention.run)
+    if DEVICE == "xpu":
+        check("sparse attention with every block computed", attention.run, tokens, 1e-6)
 
 
 if __name__ == "__main__":

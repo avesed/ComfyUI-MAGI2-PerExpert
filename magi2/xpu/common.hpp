@@ -32,3 +32,17 @@ template <class F>
 void launch(sycl::queue* q, size_t groups, int threads, F f) {
   q->parallel_for(sycl::nd_range<1>(groups * threads, threads), Big<F>{f});
 }
+
+constexpr int RUN = 256;  // columns read or written at once
+
+template <int N = RUN>
+ESIMD_INLINE simd<float, N> load_run(const bf16* x) {
+  simd<u32, N> v = block_load<uint16_t, N>(reinterpret_cast<const uint16_t*>(x), properties{alignment<64>});
+  v <<= 16;
+  return v.template bit_cast_view<float>().read();
+}
+template <int N = RUN>
+ESIMD_INLINE void store_run(bf16* x, simd<float, N> v) {
+  simd<bf16, N> b = v;
+  block_store<uint16_t, N>(reinterpret_cast<uint16_t*>(x), b.template bit_cast_view<uint16_t>().read(), properties{alignment<64>});
+}

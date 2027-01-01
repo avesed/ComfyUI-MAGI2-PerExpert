@@ -1,42 +1,11 @@
-"""MAGI-2's kernels on the Arc B580 (Xe2): libmagi2_experts.so, built by build.sh, and Intel's INT8 attention."""
+"""MAGI-2's kernels on the Arc B580 (Xe2): libmagi2_experts.so, built by build.sh."""
 import ctypes
-import math
 from pathlib import Path
 
 import torch
 
 HEADS, HEAD, KV_HEADS = 64, 128, 8  # attention
 BLOCK, GROUP, TEAM = 64, 512, 128   # as in attention.cpp, TEAM in queries
-
-
-@torch.compile(dynamic=True)
-def rms_norm(x, w):
-    x = x.float()
-    return (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w).bfloat16()
-
-
-@torch.compile(dynamic=True)
-def swiglu7(x):
-    g, u = x.float().chunk(2, -1)
-    g = g.clamp(max=7.0)
-    return (g * torch.sigmoid(1.702 * g) * (u.clamp(-7.0, 7.0) + 1)).bfloat16()
-
-
-@torch.compile(dynamic=True)
-def norm_rope(x, w, rope):
-    """[n, heads, HEAD] -> [heads, n, HEAD]: RMS norm of each head, then the rotation of its first 96 channels."""
-    x = x.float()
-    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
-    sin, cos = rope[:, None].chunk(2, -1)
-    a, b, rest = x.split([48, 48, 32], -1)
-    return torch.cat([a * cos - b * sin, b * cos + a * sin, rest], -1).bfloat16().transpose(0, 1)
-
-
-@torch.compile(dynamic=True)
-def gated(out, lse, q, mean, sinks, gate):
-    """[heads, n, HEAD] -> [n, heads * HEAD]: times gate and what the sink leaves; lse in log2, from keys without their mean."""
-    lse = lse.float() * math.log(2) + (q.float() * mean).sum(-1) / math.sqrt(HEAD)
-    return (out.float() * (torch.sigmoid(lse - sinks[:, None]) * gate.T)[..., None]).transpose(0, 1).flatten(1).bfloat16()
 
 
 class Stream(torch.xpu.Stream):
@@ -48,12 +17,9 @@ class Stream(torch.xpu.Stream):
 
 
 class Kernels:
-    TOGETHER = 2  # pieces that attention takes at once: Intel's kernel prepares all keys at every call
-
     def __init__(self):
         self.lib = ctypes.CDLL(str(Path(__file__).parent / "libmagi2_experts.so"))
         self.lib.magi2_lock.restype = ctypes.c_void_p
-        self.norm, self.swiglu7 = rms_norm, swiglu7
         torch.backends.mkldnn.deterministic = True  # the same seed gives the same clip
 
     def __call__(self, name, *args):
@@ -92,6 +58,16 @@ class Kernels:
         """Where the INT8 form of x goes."""
         return torch.empty(x.shape, dtype=torch.int8, device="xpu")
 
+    def norm(self, x, w):
+        out = torch.empty_like(x)
+        self("rms_norm", x, w, out, len(x))
+        return out
+
+    def swiglu7(self, x):
+        out = x.new_empty(len(x), x.shape[1] // 2)
+        self("swiglu", x, out, len(x), out.shape[1])
+        return out
+
     def attention(self, room):
         return Attention(self, room)
 
@@ -106,46 +82,47 @@ class Attention:
 
     def put(self, at, k, v, k_norm, rope):
         """k, v: [n, KV_HEADS * HEAD] bf16 of the tokens from `at` on; rope [n, 96] = sin, cos."""
-        self.k[:, at:at + len(k)] = norm_rope(k.unflatten(1, (KV_HEADS, HEAD)), k_norm, rope)
+        self.run_kernel("rope", k.contiguous(), k_norm, rope, self.k[:, at:], len(k), KV_HEADS, self.k.shape[1])
         self.v[:, at:at + len(k)] = v.unflatten(1, (KV_HEADS, HEAD)).transpose(0, 1)
 
     def ready(self):
-        """After the last put()."""
+        """After the last put(): INT8 keys and values in the order of attention.cpp's tile(); k less its mean, v relative to the largest value
+        of every channel."""
         self.mean = self.k.mean(1, keepdim=True, dtype=torch.float32)
         self.k -= self.mean
-
-    def ready_sparse(self):
-        """After ready() for run_sparse(): INT8 keys."""
         tokens = self.k.shape[1]
-        self.k8, scales = torch.empty(self.k.shape, dtype=torch.int8, device="xpu"), []
-        for k, k8 in zip(self.k, self.k8):
-            k = torch.nn.functional.pad(k, (0, 0, 0, -tokens % BLOCK)).view(-1, BLOCK, HEAD)
-            scales.append(k.abs().amax((1, 2)).float().clamp_(min=1e-8) / 127)
-            k8.copy_((k / scales[-1][:, None, None]).round_().view(-1, HEAD)[:tokens])
-        self.k_scale = torch.stack(scales)
+        blocks = -(-tokens // BLOCK)
+        self.k8, self.v8 = torch.empty(2, KV_HEADS, blocks, BLOCK * HEAD, dtype=torch.int8, device="xpu")
+        self.k_scale, self.v_scale = torch.empty(KV_HEADS, blocks, device="xpu"), self.v.abs().amax(1).float().clamp_(min=1e-8) / 127
+        for h in range(KV_HEADS):
+            self.v[h] /= self.v_scale[h]
+            k, v = (torch.nn.functional.pad(x[h], (0, 0, 0, -tokens % BLOCK)).view(blocks, BLOCK, HEAD) for x in (self.k, self.v))
+            self.k_scale[h] = k.abs().amax((1, 2)).float().clamp_(min=1e-8) / 127
+            k, v = (x.round_().to(torch.int8) for x in (k / self.k_scale[h, :, None, None], v.float()))
+            self.k8[h] = k.view(blocks, 4, 16, 4, 8, 4).permute(0, 1, 3, 4, 2, 5).flatten(1)
+            self.v8[h] = v.view(blocks, 2, 8, 4, 8, 16).permute(0, 4, 1, 2, 5, 3).flatten(1)
 
-    def run_sparse(self, q, q_norm, rope, sinks, gate, video, share):
-        """As run(). Of the first `video` keys, blocks with less than this share of the attention of 128 queries count through one
-        virtual key each."""
-        rows, tokens = len(q), self.k.shape[1]
-        q = norm_rope(q.unflatten(1, (HEADS, HEAD)), q_norm, rope).contiguous()
-        middle = torch.stack([part.mean(1, dtype=torch.float32) for part in q.split(GROUP, 1)], 1).bfloat16()  # [HEADS, groups, HEAD]
-        teams, n, blocks = -(-rows // TEAM), HEADS // KV_HEADS * middle.shape[1], -(-tokens // BLOCK)
-        near_k, near_v = q.new_empty(2, KV_HEADS, n, blocks, HEAD)
-        total, bias = torch.full((2, KV_HEADS, n, -(-blocks // 16) * 16), -1e30, device="xpu")
-        self.run_kernel("glance", middle, self.k, self.v, near_k, near_v, total, bias, n, tokens, total.shape[-1])
-        top = total.amax(-1)
-        bias -= top[..., None]
-        out, self.count = q.new_empty(rows, HEADS, HEAD), torch.empty(HEADS, teams, dtype=torch.int32, device="xpu")
-        self.run_kernel("attend", q, self.k8, self.k_scale, self.v, near_k, near_v, bias, top, self.mean, sinks, gate, out, self.count,
-                        HEADS, rows, tokens, video // BLOCK, round(share * 1e6))
-        return out.flatten(1)
-
-    def run(self, q, q_norm, rope, sinks, gate):
+    def run(self, q, q_norm, rope, sinks, gate, video=0, share=0):
         """[n, HEADS * HEAD] bf16 for q [n, HEADS * HEAD] bf16, times gate [n, HEADS]. sinks [HEADS]: the logit each head can
-        attend to instead."""
-        import auto_round_kernel
-
-        q = norm_rope(q.unflatten(1, (HEADS, HEAD)), q_norm, rope).contiguous()
-        out, lse = auto_round_kernel.sagev1(q[None], self.k[None], self.v[None], enable_gqa=True, smooth_k=False, return_lse=True)
-        return gated(out[0], lse[0], q, self.mean.repeat_interleave(HEADS // KV_HEADS, 0), sinks, gate)
+        attend to instead. Of the first `video` keys, blocks with less than this share of the attention of 128 queries count through
+        one virtual key each; share 0: none."""
+        rows, tokens = len(q), self.k.shape[1]
+        q, raw, out = q.new_empty(HEADS, rows, HEAD), q, q.new_empty(rows, HEADS, HEAD)
+        self.run_kernel("rope", raw, q_norm, rope, q, rows, HEADS, rows)
+        level = self.wanted = far = far_sum = None
+        if share:
+            middle = torch.stack([part.mean(1, dtype=torch.float32) for part in q.split(GROUP, 1)], 1).bfloat16()  # [HEADS, groups, HEAD]
+            teams, n, blocks = -(-rows // TEAM), HEADS // KV_HEADS * middle.shape[1], -(-tokens // BLOCK)
+            windows = -(-blocks // 16)
+            near_k, near_v = q.new_empty(2, KV_HEADS, n, blocks, HEAD)
+            total, bias = torch.full((2, KV_HEADS, n, windows * 16), -1e30, device="xpu")
+            self.run_kernel("glance", middle, self.k, self.v, near_k, near_v, total, bias, n, tokens, windows * 16)
+            level = total.amax(-1)
+            bias -= level[..., None]
+            self.wanted = torch.empty(HEADS, teams, windows, dtype=torch.int32, device="xpu")
+            far, far_sum = torch.empty(HEADS, rows, HEAD, device="xpu"), torch.empty(HEADS, rows, device="xpu")
+            self.run_kernel("far", q, near_k, near_v, bias, level, self.mean, sinks, self.wanted, far, far_sum, HEADS, rows, blocks, video // BLOCK,
+                            round(share * 1e6))
+        self.run_kernel("near", q, self.k8, self.k_scale, self.v8, self.v_scale, self.mean, sinks, gate, level, self.wanted, far, far_sum, out,
+                        HEADS, rows, tokens)
+        return out.flatten(1)

@@ -50,7 +50,6 @@ def compiled(source, arch):
 
 
 class Kernels:
-    TOGETHER = 1  # pieces that attention takes at once
     stream = torch.cuda.Stream  # for copies
 
     def __init__(self):

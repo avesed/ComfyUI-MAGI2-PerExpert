@@ -21,7 +21,6 @@ with its own kernels for NVIDIA cards and the Intel Arc B580.
 cd ComfyUI/custom_nodes
 git clone https://github.com/Avesed/ComfyUI-MAGI2-PerExpert
 git clone https://github.com/IHaBiS02/comfyui-fitq   # NVIDIA: opens the small text encoder
-pip install auto-round-lib==0.17.0                   # Arc B580: Intel's INT8 attention
 cd ../models
 hf download Avesed/MAGI-2-PerExpert-2.2bit --local-dir magi2/MAGI-2-PerExpert-2.2bit
 ```

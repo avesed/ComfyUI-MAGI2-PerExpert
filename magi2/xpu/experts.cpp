@@ -352,17 +352,6 @@ ESIMD_INLINE void score_rows(const bf16* x, const float* router, const float* bi
 
 // ---- Residual mixes (manifold-constrained hyper-connections) ----
 
-constexpr int RUN = 128;  // columns read or written at once
-
-ESIMD_INLINE simd<float, RUN> load_run(const bf16* x) {
-  simd<u32, RUN> v = block_load<uint16_t, RUN>(reinterpret_cast<const uint16_t*>(x), properties{alignment<64>});
-  v <<= 16;
-  return v.bit_cast_view<float>().read();
-}
-ESIMD_INLINE void store_run(bf16* x, simd<float, RUN> v) {
-  simd<bf16, RUN> b = v;
-  block_store<uint16_t, RUN>(reinterpret_cast<uint16_t*>(x), b.bit_cast_view<uint16_t>().read(), properties{alignment<64>});
-}
 ESIMD_INLINE simd<float, 32> sigmoid(simd<float, 32> x) { return inv(simd<float, 32>(exp(simd<float, 32>(-x)) + 1.0f)); }
 
 // A 4 x 4 matrix made doubly stochastic by 20 rounds of Sinkhorn-Knopp, from a softmax of each row
@@ -517,6 +506,32 @@ void magi2_gemm2(sycl::queue* q, const Matrix* bank, const Share* plan, const in
   constexpr int SLICE = 32, SLICES = D / SLICE;
   launch(q, size_t(EXPERTS) * SLICES, THREADS(FF, SLICE), [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
     gemm<FF, SLICE, 32, false>(it, bank, plan, SLICES, a, scale, y);
+  });
+}
+
+// x [tokens, C] bf16 over its root mean square, times w [C] -> out
+void magi2_rms_norm(sycl::queue* q, const bf16* x, const float* w, bf16* out, int tokens) {
+  constexpr int N = 512;  // columns at once
+  launch(q, tokens, 1, [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+    const size_t at = it.get_global_id(0) * C;
+    simd<float, N> power = 0;
+    for (int c = 0; c < C; c += N) {
+      simd<float, N> v = load_run<N>(x + at + c);
+      power += v * v;
+    }
+    const float scale = rsqrt<float>(reduce<float>(power, std::plus<>()) / C + 1e-6f);
+    for (int c = 0; c < C; c += N) store_run<N>(out + at + c, load_run<N>(x + at + c) * block_load<float, N>(w + c, properties{alignment<64>}) * scale);
+  });
+}
+
+// x [tokens, 2 n] bf16 = gate, up -> out [tokens, n]: SwiGLU with both limited to 7
+void magi2_swiglu(sycl::queue* q, const bf16* x, bf16* out, int tokens, int n) {
+  launch(q, tokens, 1, [=](sycl::nd_item<1> it) SYCL_ESIMD_FUNCTION {
+    const size_t at = it.get_global_id(0) * n;
+    for (int c = 0; c < n; c += RUN) {
+      simd<float, RUN> g = min<float>(load_run(x + 2 * at + c), 7.0f), up = max<float>(min<float>(load_run(x + 2 * at + n + c), 7.0f), -7.0f);
+      store_run(out + at + c, g * inv(simd<float, RUN>(exp(simd<float, RUN>(g * -1.702f)) + 1.0f)) * (up + 1.0f));
+    }
   });
 }
 
